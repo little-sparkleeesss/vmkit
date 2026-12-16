@@ -1,0 +1,61 @@
+"""CLI exec regression tests without a VM, socket or SSH connection."""
+import io
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import vmkit
+
+
+class ExecTests(unittest.TestCase):
+    def cli(self, *args):
+        with patch.object(sys, "argv", ["vmkit.py", "exec", *args]), \
+                patch.object(sys, "stdout", new_callable=io.StringIO) as out:
+            return vmkit._cli(), out.getvalue()
+
+    @patch.object(vmkit, "SshConsole")
+    def test_ssh_dispatch(self, ssh):
+        ssh.return_value.run.return_value = ("output", 7)
+        self.assertEqual(self.cli("--ssh", "host", "status"), (0, "output\n[rc=7]\n"))
+        ssh.assert_called_once_with("host", port=22, user="root", keyfile=None,
+                                    strict_host_checking=True)
+        ssh.return_value.run.assert_called_once_with("status")
+
+    @patch.object(vmkit, "SshConsole")
+    def test_ssh_check(self, ssh):
+        for rc in (0, 7, 255):
+            with self.subTest(rc=rc):
+                ssh.return_value.run.return_value = ("output", rc)
+                result = self.cli("--ssh", "--check", "--port", "2222", "--user", "tester",
+                                  "--key", "key", "--insecure", "host", "uname -r")
+                self.assertEqual(result, (rc, f"output\n[rc={rc}]\n"))
+                ssh.assert_called_with("host", port=2222, user="tester", keyfile="key",
+                                       strict_host_checking=False)
+                ssh.return_value.run.assert_called_with("uname -r")
+
+    @patch.object(vmkit, "Console")
+    @patch.object(vmkit, "login_alpine")
+    @patch.object(vmkit, "run_cmd", return_value=("failed", 42))
+    def test_serial(self, run, login, console):
+        for args, rc in [(("sock", "false"), 0), (("--check", "sock", "false"), 42),
+                         (("sock", "false", "--check"), 42)]:
+            with self.subTest(args=args):
+                console.reset_mock()
+                self.assertEqual(self.cli(*args), (rc, "failed\n[rc=42]\n"))
+                console.return_value.close.assert_called_once_with()
+                run.assert_called_with(console.return_value, "false", timeout=30)
+
+    @patch.object(vmkit, "Console")
+    @patch.object(vmkit, "login_alpine", side_effect=vmkit.Timeout("boot"))
+    def test_serial_timeout(self, login, console):
+        for args in [(), ("--check",)]:
+            console.reset_mock()
+            with self.assertRaises(vmkit.Timeout):
+                self.cli(*args, "sock", "true")
+            console.return_value.close.assert_called_once_with()
+
+
+if __name__ == "__main__":
+    unittest.main()

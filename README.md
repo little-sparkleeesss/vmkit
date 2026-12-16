@@ -101,6 +101,13 @@ python3 vmkit.py logfilter <brief|normal|verbose> < log   # 终端日志分级�
 python3 vmkit.py status [--dir DIR]      # 扫 *.pid 列运行中 VM
 ```
 
+`exec` 默认打印命令输出和 `[rc=N]`，收到命令结果后退出码为 `0`。CI 请使用 `--check`，输出格式不变，但退出码跟随串口命令或 SSH 客户端。`--check` 也会透传 SSH 连接失败的退出码。
+
+```bash
+python3 vmkit.py exec --check logs/vm1.sock 'test -e /dev/net/tun'
+python3 vmkit.py exec --ssh --check --port 2222 --user tester 127.0.0.1 'uname -r'
+```
+
 ## 默认值(可覆盖)
 - **ISO**:`$VMKIT_ISO`(.env 或 export)或 `build_base(iso=...)`,**必填**(无默认机器路径)。
 - apk 源:`$VMKIT_APK_REPOS` 覆盖;缺省 USTC v3.24 main+community。换版本改 URL 版本号,常用镜像见 `.example.env`。

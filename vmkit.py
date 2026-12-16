@@ -1076,21 +1076,28 @@ def logfilter(level: str = "normal", src=None, out=None) -> int:
 
 
 # ===================== CLI =====================
+def _exec_serial(sock: str, cmd: str) -> tuple[str, int]:
+    con = Console(sock, log_path=None)
+    try:
+        con.connect(10)
+        login_alpine(con, 60)
+        return run_cmd(con, cmd, timeout=30)
+    finally:
+        con.close()
+
+
 def _cli() -> int:
     import argparse, json
     argv = sys.argv[1:]
 
     # 向后兼容快路径:python3 vmkit.py exec <sock> '<cmd>' (串口)
-    if len(argv) >= 2 and argv[0] == "exec" and not argv[1].startswith("--"):
+    if (len(argv) >= 2 and argv[0] == "exec" and not argv[1].startswith("--")
+            and argv[1] != "-h" and "--check" not in argv[2:]):
         if len(argv) < 3:
             print("用法: vmkit.py exec <sock> '<cmd>'", file=sys.stderr)
             return 2
-        sock, cmd = argv[1], argv[2]
-        con = Console(sock, log_path=None); con.connect(10)
-        login_alpine(con, 60)
-        out, rc = run_cmd(con, cmd, timeout=30)
+        out, rc = _exec_serial(argv[1], argv[2])
         print(out); print(f"[rc={rc}]")
-        con.close()
         return 0
 
     ap = argparse.ArgumentParser(prog="vmkit")
@@ -1127,15 +1134,17 @@ def _cli() -> int:
     st = sub.add_parser("status", help="扫描 pidfile 目录列出运行中 VM")
     st.add_argument("--dir", default=".")
 
-    # exec --ssh <host> <cmd>
-    es = sub.add_parser("exec", help="exec --ssh [--port] [--user] [--key] [--insecure] <host> '<cmd>'")
-    es.add_argument("--ssh", action="store_true")
-    es.add_argument("--port", type=int, default=22)
-    es.add_argument("--user", default="root")
+    # exec [--check] [--ssh] <target> <command>
+    es = sub.add_parser("exec", help="通过串口或 SSH 执行命令, --check 透传退出码")
+    es.add_argument("--check", action="store_true", help="透传命令退出码, 默认仅打印 [rc=N] 并返回 0")
+    es.add_argument("--ssh", action="store_true", help="使用 SSH 而非 Alpine 串口")
+    es.add_argument("--port", type=int)
+    es.add_argument("--user")
     es.add_argument("--key")
     es.add_argument("--insecure", action="store_true",
                     help="关闭 host key 校验(仅限可信/一次性环境)")
-    es.add_argument("host"); es.add_argument("cmd")
+    es.add_argument("target", help="串口 socket 路径或 SSH 主机")
+    es.add_argument("command", help="单个命令字符串")
 
     # port-free:端口是否可绑定(复用 port_free,供 shell 编排做端口预检)
     pf = sub.add_parser("port-free", help="端口是否可绑定（0=可绑定，1=已占用）")
@@ -1237,12 +1246,18 @@ def _cli() -> int:
             print(f"{name} {pid}")
         return 0
 
-    if ns.cmd == "exec" and ns.ssh:
-        s = SshConsole(ns.host, port=ns.port, user=ns.user, keyfile=ns.key,
-                       strict_host_checking=not ns.insecure)
-        out, rc = s.run(ns.cmd)
+    if ns.cmd == "exec":
+        if ns.ssh:
+            s = SshConsole(ns.target, port=22 if ns.port is None else ns.port,
+                           user="root" if ns.user is None else ns.user, keyfile=ns.key,
+                           strict_host_checking=not ns.insecure)
+            out, rc = s.run(ns.command)
+        else:
+            if ns.port is not None or ns.user is not None or ns.key is not None or ns.insecure:
+                es.error("--port, --user, --key, --insecure require --ssh")
+            out, rc = _exec_serial(ns.target, ns.command)
         print(out); print(f"[rc={rc}]")
-        return 0
+        return rc if ns.check else 0
 
     if ns.cmd == "port-free":
         return 0 if port_free(ns.host, ns.port) else 1
