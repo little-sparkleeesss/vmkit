@@ -589,6 +589,38 @@ def run_cmd(con: Console, cmd: str, timeout: float = 20.0):
 
 
 # ===================== 一次性串口 VM =====================
+@contextmanager
+def _new_artifact(local):
+    """逐级打开真实目录, 在同目录校验完成后原子发布, 不替换任何已有路径."""
+    parent, name = os.path.split(os.fspath(local))
+    if name in ("", ".", ".."):
+        raise ValueError("expected a new local file path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/" if os.path.isabs(parent) else ".", flags)
+    try:
+        for part in parent.split("/"):
+            if part not in ("", "."):
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(f"refusing to overwrite {local}")
+        tmp = f".vmkit-{uuid.uuid4().hex}.part"
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(out, "wb") as f:
+                yield f
+            os.link(tmp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        finally:
+            os.unlink(tmp, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
 class Guest:
     """由 vm() 提供的临时 guest. 串口将 stdout 和 stderr 合并为文本."""
 
@@ -598,6 +630,79 @@ class Guest:
         self.log_dir = log_dir
         self.failed = False
         self.upload_failed = False
+        self.collect_failed = False
+
+    def get(self, remote: str, local, timeout: float = 900):
+        """从 guest 收集普通文件, 校验后才发布到未占用的本地路径."""
+        try:
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("expected a positive finite timeout")
+            if not remote.startswith("/") or remote.endswith("/") or "\0" in remote:
+                raise ValueError("expected an absolute guest file path")
+            with _new_artifact(local) as out:
+                self._download(remote, out, timeout)
+        except BaseException:
+            self.failed = self.collect_failed = True
+            raise
+
+    def _download(self, remote, out, timeout):
+        limit = 8 * 1024 * 1024
+        token = uuid.uuid4().hex
+        script = (
+            f'set -e; src={shlex.quote(remote)}; test -f "$src"; test ! -L "$src"; '
+            f'n=$(stat -c %s "$src"); test "$n" -le {limit}; sum=$(sha256sum <"$src"); '
+            f'printf "\\n{token}:file:%s:%s\\n" "$n" "${{sum%% *}}"; base64 <"$src"'
+        )
+        encoded = base64.b64encode(script.encode()).decode()
+        command = (f'v=$(printf %s {encoded} | base64 -d) && sh -c "$v"; '
+                   f"printf '\\n%s:end:%d\\n' {token} $?")
+        if len(command) >= 4096:
+            raise ValueError("guest path exceeds serial line limit")
+        con = self.console
+        deadline = time.monotonic() + timeout
+        header = re.compile(token.encode() + rb":file:(\d{1,8}):([0-9a-f]{64})")
+        trailer = token.encode() + b":end:"
+        size = None
+        digest = hashlib.sha256()
+        received = 0
+        # 只解析有界的 base64 行. 不记录文件内容或将其附加到异常尾部.
+        log, con.log = con.log, None
+        try:
+            con.sendline(command)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Timeout(f"collection of {remote!r} timed out after {timeout}s")
+                pos = con.buf.find(b"\n")
+                if pos > 8192 or pos < 0 and len(con.buf) > 8192:
+                    raise RuntimeError("oversized serial collection frame")
+                if pos < 0:
+                    _check_startup(self.machine, "collect")
+                    con._drain(min(0.5, remaining), first_chunk=True)
+                    continue
+                line = bytes(con.buf[:pos]).rstrip(b"\r")
+                del con.buf[:pos + 1]
+                if line.startswith(trailer):
+                    if line != trailer + b"0" or size is None:
+                        raise RuntimeError(f"cannot collect {remote!r}: expected a readable regular file <= 8 MiB")
+                    if received != size or digest.hexdigest().encode() != expected:
+                        raise RuntimeError("collection size or SHA-256 mismatch")
+                    return
+                if size is None:
+                    match = header.fullmatch(line)
+                    if match:
+                        size, expected = int(match[1]), match[2]
+                        if size > limit:
+                            raise RuntimeError("collection exceeds 8 MiB")
+                    continue
+                data = base64.b64decode(line, validate=True)
+                received += len(data)
+                if received > size:
+                    raise RuntimeError("collection exceeds declared size")
+                out.write(data)
+                digest.update(data)
+        finally:
+            con.log = log
 
     def put(self, local, remote: str, timeout: float = 900):
         """通过串口上传单个普通文件, 校验 SHA-256 后替换目标文件."""
@@ -766,7 +871,9 @@ def vm(image: str):
         except Exception as exc:
             raise RuntimeError(f"cleanup: {exc}; inspect {directory}") from exc
         if not success:
-            if phase == "command" and guest.upload_failed:
+            if phase == "command" and guest.collect_failed:
+                phase = "collect"
+            elif phase == "command" and guest.upload_failed:
                 phase = "upload"
             print(f"vmkit: {phase} failed; logs: {directory}", file=sys.stderr)
 
@@ -1567,13 +1674,22 @@ def _copy_spec(value):
     return local, "/" + remote
 
 
-def _run_cli(image, argv, timeout, copies=()):
+def _collect_spec(value):
+    remote, _, local = value.partition(":")
+    if not remote.startswith("/") or remote.endswith("/") or not local or local.endswith("/"):
+        raise ValueError("expected /absolute/guest/path:LOCAL")
+    return remote, local
+
+
+def _run_cli(image, argv, timeout, copies=(), collects=()):
     try:
         with vm(image) as guest:
             for local, remote in copies:
                 guest.put(local, remote)
             result = guest.run(argv, timeout=timeout)
             sys.stdout.write(result.stdout)
+            for remote, local in collects:
+                guest.get(remote, local)
             return result.returncode
     except Timeout as error:
         print(f"run {image}: timeout: {error}", file=sys.stderr)
@@ -1600,9 +1716,11 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--copy LOCAL:/PATH]... [--timeout N] -- COMMAND [ARG ...]")
+    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--copy LOCAL:/PATH]... [--collect /PATH:LOCAL]... [--timeout N] -- COMMAND [ARG ...]")
     rp.add_argument("--copy", type=_copy_spec, action="append", default=[], metavar="LOCAL:/PATH",
                     help="测试前上传普通文件到 guest 绝对路径, 可重复, 每个文件最多 8 MiB")
+    rp.add_argument("--collect", type=_collect_spec, action="append", default=[], metavar="/PATH:LOCAL",
+                    help="命令结束后收集普通文件至新路径, 可重复, 每个文件最多 8 MiB")
     rp.add_argument("image")
     rp.add_argument("--timeout", type=float, default=30, help="命令超时秒数, 默认 30")
 
@@ -1687,7 +1805,7 @@ def _cli() -> int:
             rp.error("expected -- COMMAND [ARG ...]")
         if not math.isfinite(ns.timeout) or ns.timeout <= 0:
             rp.error("--timeout must be positive and finite")
-        return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy)
+        return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect)
 
     ns = ap.parse_args(argv)
 

@@ -75,6 +75,80 @@ class RunTests(unittest.TestCase):
             self.send.assert_not_called()
             self.assertLogsOnly()
 
+    def test_collect_cli(self):
+        with patch.object(vmkit.Guest, "get") as get, patch.object(sys, "argv", [
+                "vmkit.py", "run", "demo", "--collect", "/tmp/a:one", "--collect", "/tmp/b:two",
+                "--", "false"]):
+            self.rc = 7
+            self.assertEqual(vmkit._cli(), 7)
+            self.assertEqual([c.args for c in get.call_args_list], [("/tmp/a", "one"), ("/tmp/b", "two")])
+            self.rc = 0
+            get.side_effect = RuntimeError("collection failed")
+            self.assertEqual(vmkit._cli(), 125)
+            get.side_effect = vmkit.Timeout("collection timeout")
+            self.assertEqual(vmkit._cli(), 124)
+
+    def test_download(self):
+        con = vmkit.Console("unused")
+        con.log = io.BytesIO()
+        guest = vmkit.Guest(Mock(proc=self.proc), con, "unused")
+        remote = "/tmp/name' $var"
+        for i, data in enumerate((b"", bytes(range(256)) * 8)):
+            dst = self.root / str(i)
+            header = f"key:file:{len(data)}:{vmkit.hashlib.sha256(data).hexdigest()}\r\n".encode()
+            frame = header + base64.encodebytes(data) + b"\r\nkey:end:0\r\n"
+            chunks = iter(frame[j:j+37] for j in range(0, len(frame), 37))
+            def drain(timeout, first_chunk):
+                self.assertIsNone(con.log)
+                self.assertTrue(first_chunk)
+                self.assertFalse(dst.exists())
+                con.buf.extend(next(chunks))
+            with patch.object(vmkit.uuid, "uuid4", return_value=Mock(hex="key")), \
+                    patch.object(con, "_drain", side_effect=drain):
+                guest.get(remote, dst)
+            self.assertEqual(dst.read_bytes(), data)
+            self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(con.log.getvalue(), b"")
+            cmd = self.send.call_args.args[0]
+            script = base64.b64decode(re.search(r"printf %s (\S+)", cmd).group(1)).decode()
+            self.assertIn(shlex.quote(remote), script)
+
+    def test_download_failures(self):
+        con = vmkit.Console("unused")
+        guest = vmkit.Guest(Mock(proc=self.proc), con, "unused")
+        dst = self.root / "out"
+        header = b"key:file:1:" + b"0" * 64 + b"\n"
+        for frame in (b"key:end:1\n", b"x" * 8193, header.replace(b":1:", b":8388609:"),
+                      header + b"!NOTDATA\n", header + b"QQ==\nkey:end:0\n", header + b"QUI=\n"):
+            con.buf = bytearray(frame)
+            with patch.object(vmkit.uuid, "uuid4", return_value=Mock(hex="key")):
+                with self.assertRaises((RuntimeError, ValueError)) as raised:
+                    guest.get("/tmp/in", dst)
+                self.assertNotIn("NOTDATA", str(raised.exception))
+                self.assertEqual(list(self.root.iterdir()), [])
+        with patch("vmkit.time.monotonic", side_effect=[0, 2]):
+            with self.assertRaises(vmkit.Timeout):
+                guest.get("/tmp/in", dst, timeout=1)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_no_overwrite(self):
+        existing = self.root / "existing"
+        existing.write_bytes(b"keep")
+        link = self.root / "link"
+        link.symlink_to("missing")
+        directory = self.root / "dirlink"
+        directory.symlink_to(".")
+        for dst in (existing, link, directory / "new"):
+            with self.assertRaises(OSError), vmkit._new_artifact(dst):
+                self.fail("must not follow links or overwrite files")
+        raced = self.root / "raced"
+        with self.assertRaises(FileExistsError), vmkit._new_artifact(raced) as f:
+            f.write(b"discard")
+            raced.write_bytes(b"keep")
+        self.assertEqual(raced.read_bytes(), b"keep")
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertFalse(list(self.root.glob("*.part")))
+
     def test_binary_upload(self):
         path = self.root / "input"
         remote = "/tmp/a' $name"
