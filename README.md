@@ -70,7 +70,10 @@ python3 vmkit.py ps --json
 python3 vmkit.py inspect dev --json
 python3 vmkit.py logs dev --tail 50
 python3 vmkit.py logs dev --qemu
+python3 vmkit.py wait dev --for running --timeout 60
 ```
+
+`wait NAME [--dir DIR] [--for running|stopped] [--timeout N]` 默认等 `running`，限时 120 秒。它检查实例记录和进程身份，不占用串口，不探测 guest 当前响应。`stopped` 表示已确认记录的进程退出，或实例记录和磁盘、串口均已消失。等待期间若已观察到实例被同名新实例替换，或无法确认归属，返回 125。达到目标返回 0，超时返回 124。
 
 `inspect NAME [--dir DIR] [--json]` 只读查询单个实例。JSON 返回 `name`、`image`、`status`、`pid`、`socket`、`disk` 和 `logs`（`serial`、`qemu`）。已不存在的资源路径显示为 `null`。状态记录缺失、损坏或无法确认归属时返回 125，错误写入 stderr，不输出原始状态或进程命令行。
 

@@ -1936,6 +1936,53 @@ class _Instance:
                         state = 'running'
         return dict(name=self.name, image=info['image'], pid=pid, status=state)
 
+    def _wait_record(self, token):
+        try:
+            info = self.read()
+        except FileNotFoundError:
+            return None
+        if token is not None and token != info['uuid']:
+            raise RuntimeError('instance replaced while waiting')
+        return info
+
+    def wait(self, target, timeout):
+        deadline = time.monotonic() + timeout
+        token = None
+        while True:
+            info = self._wait_record(token)
+            if info is None:
+                # up may publish state and create the disk between these reads.
+                residual = False
+                for path in (self.sock, self.disk):
+                    try:
+                        os.lstat(path)
+                    except FileNotFoundError:
+                        continue
+                    residual = True
+                    break
+                info = self._wait_record(token)
+                if info is None:
+                    if residual:
+                        raise RuntimeError('missing instance metadata with residual resources')
+                    if target == 'stopped':
+                        return
+            if info is not None:
+                token = info['uuid']
+                # up 和 down 都会短暂写入 pid=None, 不能当作已经停止.
+                if info['pid'] is not None:
+                    try:
+                        state = self.status(info)['status']
+                    except FileNotFoundError:
+                        if self._wait_record(token) == info:
+                            raise RuntimeError('missing instance resource')
+                    else:
+                        if state == target and self._wait_record(token) == info:
+                            return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Timeout(f'timeout waiting for {target}')
+            time.sleep(min(0.2, remaining))
+
     def inspect(self):
         info = self.read()
         row = self.status(info)
@@ -2111,6 +2158,11 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    wait = sub.add_parser('wait', help='等待串口实例运行或停止, 不占用串口')
+    wait.add_argument('name')
+    wait.add_argument('--dir', default='logs')
+    wait.add_argument('--for', dest='target', choices=('running', 'stopped'), default='running')
+    wait.add_argument('--timeout', type=float, default=120, help='等待秒数, 默认 120')
     inspect = sub.add_parser('inspect', help='查看单个串口实例的状态和路径')
     inspect.add_argument('name')
     inspect.add_argument('--dir', default='logs')
@@ -2238,7 +2290,9 @@ def _cli() -> int:
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json)
 
     ns = ap.parse_args(argv)
-    if ns.cmd in ('ps', 'logs', 'inspect'):
+    if ns.cmd in ('ps', 'logs', 'inspect', 'wait'):
+        if ns.cmd == 'wait' and (not _valid_instance(ns.name) or not math.isfinite(ns.timeout) or ns.timeout <= 0):
+            wait.error('expected a valid instance name and a positive finite timeout')
         if ns.cmd == 'inspect' and not _valid_instance(ns.name):
             inspect.error('invalid instance name')
         if ns.cmd == 'logs' and (not _valid_instance(ns.name) or ns.tail is not None and ns.tail < 0):
@@ -2249,6 +2303,13 @@ def _cli() -> int:
             if ns.cmd == 'ps':
                 return _show_instances(ns.dir, ns.json)
             instance = _Instance(ns.name, ns.dir)
+            if ns.cmd == 'wait':
+                try:
+                    instance.wait(ns.target, ns.timeout)
+                except Timeout as error:
+                    print(f'wait {ns.name}: {error}', file=sys.stderr)
+                    return 124
+                return 0
             if ns.cmd == 'logs':
                 instance.logs(ns.qemu, ns.tail)
                 return 0

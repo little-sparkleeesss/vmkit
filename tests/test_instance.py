@@ -91,6 +91,51 @@ class InstanceTests(unittest.TestCase):
             send.assert_not_called()
         self.stop.assert_not_called()
 
+    def test_wait_concurrent_up(self):
+        self.assertEqual(self.cli('up'), 0)
+        record = json.loads(self.state.read_text())
+        with patch.object(vmkit._Instance, 'read', side_effect=[FileNotFoundError(), record, record]), \
+                patch('vmkit._verified_pid') as verify:
+            verify.return_value.__enter__.return_value = 43
+            self.assertEqual(self.inspect('wait', 'dev'), (0, ''))
+
+    def test_wait(self):
+        self.assertEqual(self.cli('up'), 0)
+        with patch('vmkit._verified_pid') as verify, patch('vmkit.Console') as console, \
+                patch('vmkit.signal.pidfd_send_signal') as send:
+            verify.return_value.__enter__.return_value = 43
+            self.assertEqual(self.inspect('wait', 'dev'), (0, ''))
+            verify.side_effect = RuntimeError('foreign PID')
+            self.assertEqual(self.inspect('wait', 'dev')[0], 125)
+            verify.side_effect = None
+            verify.return_value.__enter__.return_value = None
+            self.assertEqual(self.inspect('wait', 'dev', '--for', 'stopped')[0], 0)
+            console.assert_not_called()
+            send.assert_not_called()
+
+    def test_wait_down_and_timeout(self):
+        self.assertEqual(self.cli('up'), 0)
+        def remove(_):
+            for path in (self.sock, self.disk, self.state):
+                path.unlink()
+        with patch('vmkit._verified_pid') as verify, patch('vmkit.time.sleep', side_effect=remove):
+            verify.return_value.__enter__.return_value = 43
+            self.assertEqual(self.inspect('wait', 'dev', '--for', 'stopped')[0], 0)
+        with patch('vmkit.time.monotonic', side_effect=[0, 0, 0.1]), patch('vmkit.time.sleep') as sleep:
+            self.assertEqual(self.inspect('wait', 'dev', '--timeout', '0.1')[0], 124)
+            sleep.assert_called_once_with(0.1)
+        self.disk.touch()
+        self.assertEqual(self.inspect('wait', 'dev', '--for', 'stopped')[0], 125)
+
+    def test_wait_replacement(self):
+        self.assertEqual(self.cli('up'), 0)
+        record = json.loads(self.state.read_text())
+        replacement = dict(record, uuid=str(vmkit.uuid.uuid4()))
+        with patch.object(vmkit._Instance, 'read', side_effect=[record, replacement]), \
+                patch('vmkit._verified_pid') as verify:
+            verify.return_value.__enter__.return_value = 43
+            self.assertEqual(self.inspect('wait', 'dev')[0], 125)
+
     def test_inspect(self):
         self.assertEqual(self.cli('up'), 0)
         info = json.loads(self.state.read_text())
