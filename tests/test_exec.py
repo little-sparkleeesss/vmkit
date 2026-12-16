@@ -15,6 +15,39 @@ class ExecTests(unittest.TestCase):
                 patch.object(sys, "stdout", new_callable=io.StringIO) as out:
             return vmkit._cli(), out.getvalue()
 
+    @patch.object(vmkit, "Console")
+    @patch.object(vmkit, "login_alpine")
+    @patch.object(vmkit, "Guest")
+    def test_named_exec(self, guest, login, console):
+        run = guest.return_value.run
+        run.return_value.stdout = "  result"
+        run.return_value.returncode = 37
+        for options, directory, timeout in [((), "logs", 30), (("--dir", "tmp", "--timeout", "9"), "tmp", 9)]:
+            with self.subTest(options=options):
+                console.reset_mock()
+                args = ["printf", "a b", "--", "--check", ""]
+                self.assertEqual(self.cli("vm1", *options, "--", *args), (37, "  result"))
+                console.assert_called_once_with(f"{directory}/vm1.sock")
+                login.assert_called_with(console.return_value, 60)
+                guest.assert_called_with(None, console.return_value, directory)
+                run.assert_called_with(args, timeout=timeout)
+                console.return_value.close.assert_called_once_with()
+
+    @patch.object(vmkit, "Console")
+    @patch.object(vmkit, "login_alpine")
+    def test_named_errors(self, login, console):
+        with patch.object(sys, "stderr", io.StringIO()):
+            for args in [("../vm", "--", "true"), ("vm", "--"), ("vm", "--timeout", "nan", "--", "true")]:
+                with self.assertRaises(SystemExit) as exc:
+                    self.cli(*args)
+                self.assertEqual(exc.exception.code, 2)
+            console.assert_not_called()
+            for error, rc in [(vmkit.Timeout("boot"), 124), (OSError("socket"), 125)]:
+                console.reset_mock()
+                login.side_effect = error
+                self.assertEqual(self.cli("vm", "--", "true"), (rc, ""))
+                console.return_value.close.assert_called_once_with()
+
     @patch.object(vmkit, "SshConsole")
     def test_ssh_dispatch(self, ssh):
         ssh.return_value.run.return_value = ("output", 7)

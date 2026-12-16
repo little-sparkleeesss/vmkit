@@ -1763,6 +1763,10 @@ def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False):
     return rc
 
 
+def _valid_instance(name):
+    return re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name) is not None
+
+
 def _cp_pair(src, dst, parser):
     # A colon before the first slash identifies the guest, as in scp.
     def endpoint(value):
@@ -1771,7 +1775,7 @@ def _cp_pair(src, dst, parser):
         if ':' not in value.split('/', 1)[0]:
             return None, value
         name, _, path = value.partition(':')
-        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name) or not path.startswith('/'):
+        if not _valid_instance(name) or not path.startswith('/'):
             parser.error('expected NAME:/absolute/guest/path')
         return name, path
 
@@ -1782,28 +1786,64 @@ def _cp_pair(src, dst, parser):
     return source or target, bool(source), (src, dst)
 
 
-def _cp_cli(ns, parser):
-    name, download, paths = _cp_pair(ns.src, ns.dst, parser)
-    con = Console(os.path.join(ns.dir, name + '.sock'))
+@contextmanager
+def _attached_guest(name, directory):
+    con = Console(os.path.join(directory, name + '.sock'))
     try:
         con.connect(10)
         login_alpine(con, 60)
-        guest = Guest(None, con, ns.dir)
-        if download:
-            guest.get(*paths)
-        else:
-            guest.put(*paths)
+        yield Guest(None, con, directory)
+    finally:
+        con.close()
+
+
+def _cp_cli(ns, parser):
+    name, download, paths = _cp_pair(ns.src, ns.dst, parser)
+    try:
+        with _attached_guest(name, ns.dir) as guest:
+            if download:
+                guest.get(*paths)
+            else:
+                guest.put(*paths)
         return 0
     except (Timeout, OSError, ValueError, RuntimeError) as error:
         print(f'cp {name}: {error}', file=sys.stderr)
         return 124 if isinstance(error, Timeout) else 125
-    finally:
-        con.close()
+
+
+def _named_exec(argv):
+    import argparse
+    parser = argparse.ArgumentParser(prog='vmkit exec', usage='vmkit exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]')
+    parser.add_argument('name')
+    parser.add_argument('--dir', default='logs')
+    parser.add_argument('--timeout', type=float, default=30)
+    if '--' not in argv:
+        parser.error('expected -- COMMAND [ARG ...]')
+    split = argv.index('--')
+    ns = parser.parse_args(argv[:split])
+    if not _valid_instance(ns.name):
+        parser.error('invalid instance name')
+    if split + 1 == len(argv):
+        parser.error('expected -- COMMAND [ARG ...]')
+    if not math.isfinite(ns.timeout) or ns.timeout <= 0:
+        parser.error('--timeout must be positive and finite')
+    try:
+        with _attached_guest(ns.name, ns.dir) as guest:
+            result = guest.run(argv[split + 1:], timeout=ns.timeout)
+            sys.stdout.write(result.stdout)
+            return result.returncode
+    except (Timeout, OSError, ValueError, RuntimeError) as error:
+        print(f'exec {ns.name}: {error}', file=sys.stderr)
+        return 124 if isinstance(error, Timeout) else 125
 
 
 def _cli() -> int:
     import argparse, json
     argv = sys.argv[1:]
+
+    if (argv[:1] == ['exec'] and len(argv) >= 3 and not argv[1].startswith('--')
+            and ('--' in argv[2:] or argv[2] in ('--dir', '--timeout'))):
+        return _named_exec(argv[1:])
 
     # 向后兼容快路径:python3 vmkit.py exec <sock> '<cmd>' (串口)
     if (len(argv) >= 2 and argv[0] == "exec" and not argv[1].startswith("--")
@@ -1872,7 +1912,8 @@ def _cli() -> int:
     st.add_argument("--dir", default=".")
 
     # exec [--check] [--ssh] <target> <command>
-    es = sub.add_parser("exec", help="通过串口或 SSH 执行命令, --check 透传退出码")
+    es = sub.add_parser("exec", help="通过实例名、串口或 SSH 执行命令",
+                        description="按名称执行并透传退出码: exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]")
     es.add_argument("--check", action="store_true", help="透传命令退出码, 默认仅打印 [rc=N] 并返回 0")
     es.add_argument("--ssh", action="store_true", help="使用 SSH 而非 Alpine 串口")
     es.add_argument("--port", type=int)

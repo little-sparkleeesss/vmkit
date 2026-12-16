@@ -165,7 +165,14 @@ python3 vmkit.py logfilter <brief|normal|verbose> < log   # 终端日志分级�
 python3 vmkit.py status [--dir DIR]      # 扫 *.pid 列运行中 VM
 ```
 
-`exec` 默认打印命令输出和 `[rc=N]`，收到命令结果后退出码为 `0`。CI 请使用 `--check`，输出格式不变，但退出码跟随串口命令或 SSH 客户端。`--check` 也会透传 SSH 连接失败的退出码。
+按名称执行 `exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]` 与 `cp` 连接同一个 Alpine 串口，默认 `logs/NAME.sock`，不创建或停止 VM。命令默认限时 30 秒，超时只停止等待，不保证 guest 中的命令已停止。`--` 后按 argv 传递，stdout 只包含命令的串口输出，退出码跟随 guest，等待超时返回 124，基础设施错误返回 125。
+
+```bash
+python3 vmkit.py exec vm1 -- uname -r
+python3 vmkit.py exec vm1 --dir runs/test1/logs --timeout 60 -- sh -c 'ip link && ip route'
+```
+
+旧的 socket 路径和 SSH 形式默认打印命令输出和 `[rc=N]`，收到命令结果后退出码为 `0`。CI 请使用 `--check`，输出格式不变，但退出码跟随串口命令或 SSH 客户端。`--check` 也会透传 SSH 连接失败的退出码。
 
 ```bash
 python3 vmkit.py exec --check logs/vm1.sock 'test -e /dev/net/tun'
