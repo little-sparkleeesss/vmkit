@@ -54,6 +54,19 @@ with vmkit.vm("alpine") as guest:
 
 `guest.run` 返回 `subprocess.CompletedProcess`，字符串按 shell 脚本执行，列表按 argv 执行。每条命令在独立的 shell 中运行，不继承上条命令的 `cd` 或 `export`。只支持短命令和文本输出，编码后的串口命令行须小于 4096 字节。命令超时后应退出上下文。
 
+## 多轮串口操作
+
+```bash
+python3 vmkit.py up alpine --name dev
+python3 vmkit.py cp ./build/app dev:/tmp/app
+python3 vmkit.py exec dev -- /tmp/app
+python3 vmkit.py down dev
+```
+
+`up` 用独立 qcow2 覆盖盘启动无网卡的 Alpine 串口实例，等登录就绪后返回。`exec`、`cp` 结束不关机，`down` 停机并清理覆盖盘、串口和实例状态，可重复执行。每次启动的 QEMU 和串口启动日志保留在输出提示的独立目录。启动失败会尝试回滚。
+
+四个命令默认使用 `logs`，可用 `--dir DIR` 指定同一个可信、仅本用户可写的目录。不要修改、移动 `NAME.vmkit.json` 或覆盖盘，不要在运行中重建 base。`up` 和 `down` 使用目录互斥锁，并发冲突时请稍后重试。`down` 依赖 Linux pidfd 和可读的 `/proc/<pid>/cmdline`，不能确认归属时会报错而非按名称清理。`down` 不用于 `launch` 创建的 VMGroup。
+
 ## 本地镜像与运行自检
 
 ```bash

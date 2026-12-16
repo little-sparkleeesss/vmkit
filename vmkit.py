@@ -1353,6 +1353,27 @@ def _stop_group_pid(pid, token, name):
         os.close(fd)
 
 
+@contextmanager
+def _directory_lock(directory, *, flags=0):
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | flags)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _save_state(path, data):
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), mode="w", delete=False) as f:
+        try:
+            json.dump(data, f)
+            f.close()
+            os.replace(f.name, path)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
+
+
 class VMGroup:
     """从 base 镜像稀疏克隆起一组 VM,挂虚拟总线,串口编排。"""
 
@@ -1368,14 +1389,8 @@ class VMGroup:
         self._members = None
         self._pid_identity = None
 
-    @contextmanager
     def _lock(self):
-        fd = os.open(self.logs_dir, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
-        finally:
-            os.close(fd)
+        return _directory_lock(self.logs_dir)
 
     def _paths(self, name):
         if not re.fullmatch(r"[^/\s,\0]+", name) or name in (".", ".."):
@@ -1393,14 +1408,7 @@ class VMGroup:
     def _save(self):
         data = {"base": self.base_raw, "disks": self.disks_dir, "logs": self.logs_dir,
                 "pidfile": self._pid_identity, "members": self._members}
-        with tempfile.NamedTemporaryFile(dir=self.logs_dir, mode="w", delete=False) as f:
-            try:
-                json.dump(data, f)
-                f.close()
-                os.replace(f.name, self._state)
-            finally:
-                if os.path.exists(f.name):
-                    os.unlink(f.name)
+        _save_state(self._state, data)
 
     def launch(self, vms: dict):
         """vms: {name: {'mem','smp','nics':[(netdev,mac)]}}."""
@@ -1767,6 +1775,116 @@ def _valid_instance(name):
     return re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name) is not None
 
 
+class _Instance:
+    def __init__(self, name, directory):
+        self.name = name
+        self.directory = os.path.abspath(directory)
+        prefix = os.path.join(self.directory, name)
+        self.state = prefix + '.vmkit.json'
+        self.disk = prefix + '.qcow2'
+        self.sock = prefix + '.sock'
+
+    def _cleanup(self, info):
+        for path, key, kind in ((self.sock, 'socket', stat.S_IFSOCK), (self.disk, 'disk', stat.S_IFREG)):
+            try:
+                if VMGroup._identity(path, kind) != info[key]:
+                    raise RuntimeError(f'ownership changed: {path}')
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        os.unlink(self.state)
+
+    def up(self, image, signals=None):
+        spec = load_image(image)
+        if spec['transport'] != 'serial':
+            raise ValueError('up requires a serial image')
+        os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        with _directory_lock(self.directory, flags=os.O_NOFOLLOW):
+            for path in (self.state, self.disk, self.sock):
+                if os.path.lexists(path):
+                    raise FileExistsError(path)
+            logs = tempfile.mkdtemp(dir=self.directory, prefix=self.name + '-')
+            info = dict(name=self.name, directory=self.directory, image=image, logs=logs,
+                        uuid=str(uuid.uuid4()), pid=None, socket=None, disk=None, ready=False)
+            machine = QemuVM(self.name, serial_sock=self.sock, mem=spec['memory'], smp=spec['cpus'],
+                             disks=[{'path': self.disk, 'format': 'qcow2'}],
+                             extra=['-nic', 'none', '-uuid', info['uuid']],
+                             log_path=os.path.join(logs, 'qemu.log'))
+            machine._run_signals = signals
+            _save_state(self.state, info)
+            try:
+                with open(self.disk, 'xb'):
+                    info['disk'] = VMGroup._identity(self.disk, stat.S_IFREG)
+                _save_state(self.state, info)
+                create_overlay(spec['disk'], self.disk, backing_format=spec['format'])
+                if signals:
+                    signals.check()
+                info['starting'] = True
+                _save_state(self.state, info)
+                machine.start(clean_serial=False)
+                info['starting'] = False
+                info['pid'] = machine.proc.pid
+                _save_state(self.state, info)
+                deadline = time.monotonic() + 30
+                while not os.path.lexists(self.sock):
+                    _check_startup(machine, 'serial socket')
+                    if time.monotonic() >= deadline:
+                        raise Timeout(f'{self.name}: serial socket timeout')
+                    time.sleep(0.05)
+                info['socket'] = VMGroup._identity(self.sock, stat.S_IFSOCK)
+                _save_state(self.state, info)
+                con = Console(self.sock, log_path=os.path.join(logs, 'serial.log'))
+                try:
+                    _build_login(machine, con)
+                    _check_startup(machine, 'login')
+                finally:
+                    con.close()
+                if info['socket'] != VMGroup._identity(self.sock, stat.S_IFSOCK):
+                    raise RuntimeError(f'ownership changed: {self.sock}')
+                info['ready'] = True
+                _save_state(self.state, info)
+                if signals:
+                    signals.check()
+                print(f'{self.name} ready; logs: {logs}', flush=True)
+            except BaseException:
+                print(f'up {self.name} failed; logs: {logs}', file=sys.stderr)
+                info.update(starting=False, ready=False)
+                if machine.proc is not None:
+                    info['pid'] = machine.proc.pid
+                try:
+                    _stop_foreground(machine)
+                    info['pid'] = None
+                    self._cleanup(info)
+                except Exception:
+                    _save_state(self.state, info)
+                    raise
+                raise
+            finally:
+                if machine.logf:
+                    machine.logf.close()
+
+    def down(self):
+        if not os.path.lexists(self.directory):
+            return
+        with _directory_lock(self.directory, flags=os.O_NOFOLLOW):
+            if not os.path.lexists(self.state):
+                if os.path.lexists(self.sock) or os.path.lexists(self.disk):
+                    raise RuntimeError(f'missing instance metadata: {self.state}')
+                return
+            VMGroup._identity(self.state, stat.S_IFREG)
+            with open(self.state) as f:
+                info = json.load(f)
+            if (not isinstance(info, dict) or info.get('name') != self.name
+                    or info.get('directory') != self.directory or info.get('starting')
+                    or not {'uuid', 'pid', 'socket', 'disk'} <= info.keys()):
+                raise RuntimeError(f'instance ownership mismatch: {self.state}')
+            if info['pid'] is not None:
+                _stop_group_pid(info['pid'], info['uuid'], self.name)
+                info.update(pid=None, ready=False)
+                _save_state(self.state, info)
+            self._cleanup(info)
+
+
 def _cp_pair(src, dst, parser):
     # A colon before the first slash identifies the guest, as in scp.
     def endpoint(value):
@@ -1857,6 +1975,14 @@ def _cli() -> int:
 
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    up = sub.add_parser('up', help='启动独立串口实例并等登录就绪')
+    up.add_argument('image')
+    up.add_argument('--name', required=True)
+    down = sub.add_parser('down', help='停止实例并删除临时盘, 保留日志')
+    down.add_argument('name')
+    for parser in (up, down):
+        parser.add_argument('--dir', default='logs', help='实例目录, 默认 logs')
 
     cp = sub.add_parser('cp', help='通过串口复制文件, 仅一端为 NAME:/PATH',
                         description='上传: cp LOCAL NAME:/PATH; 下载: cp NAME:/PATH LOCAL')
@@ -1965,6 +2091,24 @@ def _cli() -> int:
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json)
 
     ns = ap.parse_args(argv)
+    if ns.cmd in ('up', 'down'):
+        if not _valid_instance(ns.name):
+            ap.error('invalid instance name')
+        instance = _Instance(ns.name, ns.dir)
+        try:
+            if ns.cmd == 'up':
+                with _RunSignals() as signals:
+                    instance.up(ns.image, signals)
+            else:
+                instance.down()
+            return 0
+        except _RunCancelled as error:
+            print(f'up {ns.name}: cancelled', file=sys.stderr)
+            return 128 + error.args[0]
+        except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f'{ns.cmd} {ns.name}: {error}', file=sys.stderr)
+            return 124 if isinstance(error, Timeout) else 125
+
     if ns.cmd == 'cp':
         return _cp_cli(ns, cp)
 
