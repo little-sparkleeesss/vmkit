@@ -54,6 +54,23 @@ with vmkit.vm("alpine") as guest:
 
 `guest.run` 返回 `subprocess.CompletedProcess`，字符串按 shell 脚本执行，列表按 argv 执行。每条命令在独立的 shell 中运行，不继承上条命令的 `cd` 或 `export`。只支持短命令和文本输出，编码后的串口命令行须小于 4096 字节。命令超时后应退出上下文。
 
+### 用自己的内核启动一次性 VM
+
+`run` 和 `vm()` 可以绕过盘内引导程序，使用宿主机上的 Linux 内核和可选的 initramfs。仍使用原镜像的临时覆盖盘、无网卡配置和 Alpine 串口登录。以下仅示范根文件系统标签确实为 `test` 的情况：
+
+```bash
+python3 vmkit.py run alpine --kernel ./bzImage --initrd ./initramfs \
+    --append 'root=LABEL=test ro console=ttyS0' -- uname -r
+```
+
+```python
+with vmkit.vm("alpine", kernel="./bzImage", initrd="./initramfs",
+              append="root=LABEL=test ro console=ttyS0") as guest:
+    print(guest.run(["uname", "-r"], check=True).stdout)
+```
+
+指定 `kernel` 必须同时传入完整的非空 `append`。vmkit 不猜测 `root=`，也不自动补齐 `console=ttyS0`。请按实际镜像选择根设备和挂载选项，确保内核或 initramfs 支持 virtio 磁盘及对应文件系统。`initrd` 和 `append` 不能单独用于盘内引导。文件路径相对当前工作目录解析，启动前检查文件非空且可读，不验证内核与镜像兼容性。
+
 ## 多轮串口操作
 
 ```bash

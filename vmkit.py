@@ -826,17 +826,36 @@ def _stop_foreground(machine):
             machine.logf.close()
 
 
+def _kernel_args(kernel, initrd, append):
+    if kernel is None:
+        if initrd is not None or append is not None:
+            raise ValueError('--initrd and --append require --kernel')
+        return []
+    if not isinstance(append, str) or not append.strip() or '\0' in append:
+        raise ValueError('--kernel requires explicit --append (include console=ttyS0)')
+    args = []
+    for flag, path in (('-kernel', kernel), ('-initrd', initrd)):
+        if path is None:
+            continue
+        path = os.path.abspath(path)
+        if not os.path.isfile(path) or not os.access(path, os.R_OK) or os.path.getsize(path) == 0:
+            raise ValueError(f'-{flag}: expected a readable non-empty file: {path}')
+        args.extend([flag, path])
+    return args + ['-append', append]
+
+
 @contextmanager
-def vm(image: str, *, _report=None, _signals=None):
+def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _report=None, _signals=None):
     """使用只读 base 及临时覆盖盘, 不启用默认网卡. 异常或命令失败时保留日志."""
     spec = load_image(image)
     if spec["transport"] != "serial":
         raise ValueError("run currently requires a serial image; SSH is not supported")
+    boot_args = _kernel_args(kernel, initrd, append)
     directory = tempfile.mkdtemp(prefix="vmkit-run-")
     disk = os.path.join(directory, "disk.qcow2")
     sock = os.path.join(directory, "serial.sock")
     machine = QemuVM(image, serial_sock=sock, disks=[{"path": disk, "format": "qcow2"}],
-                     mem=spec["memory"], smp=spec["cpus"], extra=["-nic", "none"],
+                     mem=spec["memory"], smp=spec["cpus"], extra=["-nic", "none", *boot_args],
                      log_path=os.path.join(directory, "qemu.log"))
     machine._run_signals = _signals
     phase = "overlay"
@@ -1743,11 +1762,12 @@ class _RunSignals:
             self.check()
 
 
-def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False):
+def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False, *, kernel=None, initrd=None, append=None):
     report = dict(ok=False, phase="image", returncode=None, stdout="", error=None,
                   cleanup="not_needed", logs={}, collected=[])
     try:
-        with _RunSignals() as signals, vm(image, _report=report if as_json else None, _signals=signals) as guest:
+        with _RunSignals() as signals, vm(image, kernel=kernel, initrd=initrd, append=append,
+                                         _report=report if as_json else None, _signals=signals) as guest:
             signals.check()
             report["phase"] = "upload"
             for local, remote in copies:
@@ -2300,7 +2320,10 @@ def _cli() -> int:
     cp.add_argument('src')
     cp.add_argument('dst')
 
-    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [--cp SRC DST]... [--timeout N] -- COMMAND [ARG ...]")
+    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [--cp SRC DST]... [--kernel FILE [--initrd FILE] --append CMDLINE] [--timeout N] -- COMMAND [ARG ...]")
+    rp.add_argument('--kernel', help='从宿主机内核文件直接启动, 需显式指定 --append')
+    rp.add_argument('--initrd', help='可选的宿主机 initramfs 文件, 需 --kernel')
+    rp.add_argument('--append', help='完整内核命令行, 指定实际 root 和 console=ttyS0')
     rp.add_argument('--cp', nargs=2, action='append', default=[], metavar=('SRC', 'DST'),
                     help='一端为 IMAGE:/PATH, 执行前上传或执行后下载, 可重复')
     rp.add_argument("--copy", type=_copy_spec, action="append", default=[], metavar="LOCAL:/PATH",
@@ -2398,7 +2421,8 @@ def _cli() -> int:
             if name != ns.image:
                 rp.error(f'--cp guest must be {ns.image}:/PATH')
             (ns.collect if download else ns.copy).append(paths)
-        return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json)
+        boot = {key: getattr(ns, key) for key in ('kernel', 'initrd', 'append') if getattr(ns, key) is not None}
+        return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json, **boot)
 
     ns = ap.parse_args(argv)
     if ns.cmd in ('ps', 'logs', 'inspect', 'wait', 'gc'):

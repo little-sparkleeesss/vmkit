@@ -64,6 +64,39 @@ class RunTests(unittest.TestCase):
         self.proc.wait.assert_called_once()
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_direct_kernel(self):
+        kernel = self.root / 'kernel file'
+        initrd = self.root / 'initrd'
+        for path in (kernel, initrd):
+            path.write_bytes(b'mock')
+        args = 'root=LABEL=test ro console=ttyS0'
+        rc, report = self.json_run('--kernel', str(kernel), '--initrd', str(initrd), '--append', args)
+        self.assertEqual(rc, 0, report)
+        cmd = self.popen.call_args.args[0]
+        for flag, value in [('-kernel', str(kernel)), ('-initrd', str(initrd)), ('-append', args), ('-nic', 'none')]:
+            self.assertEqual(cmd[cmd.index(flag) + 1], value)
+        self.assertIn('-drive', cmd)
+        self.assertIn('-serial', cmd)
+        with vmkit.vm('demo', kernel=kernel, append=args):
+            self.assertNotIn('-initrd', self.popen.call_args.args[0])
+        self.assertEqual(set(self.root.iterdir()), {kernel, initrd})
+
+    def test_kernel_preflight(self):
+        kernel = self.root / 'kernel'
+        kernel.write_bytes(b'mock')
+        empty = self.root / 'empty'
+        empty.touch()
+        for options in [('--initrd', str(empty)), ('--append', 'test'), ('--kernel', str(kernel)),
+                        ('--kernel', str(kernel), '--append', ' '),
+                        ('--kernel', str(self.root / 'missing'), '--append', 'console=ttyS0'),
+                        ('--kernel', str(kernel), '--initrd', str(empty), '--append', 'console=ttyS0')]:
+            with self.subTest(options=options):
+                rc, report = self.json_run(*options)
+                self.assertEqual(rc, 125)
+                self.assertEqual(report['cleanup'], 'not_needed')
+        self.popen.assert_not_called()
+        self.overlay.assert_not_called()
+
     def json_run(self, *options):
         self.out.seek(0)
         self.out.truncate()
