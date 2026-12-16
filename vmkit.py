@@ -827,7 +827,7 @@ def _stop_foreground(machine):
 
 
 @contextmanager
-def vm(image: str):
+def vm(image: str, *, _report=None):
     """使用只读 base 及临时覆盖盘, 不启用默认网卡. 异常或命令失败时保留日志."""
     spec = load_image(image)
     if spec["transport"] != "serial":
@@ -869,13 +869,21 @@ def vm(image: str):
                     except FileNotFoundError:
                         pass
         except Exception as exc:
+            phase = "cleanup"
             raise RuntimeError(f"cleanup: {exc}; inspect {directory}") from exc
-        if not success:
+        finally:
             if phase == "command" and guest.collect_failed:
                 phase = "collect"
             elif phase == "command" and guest.upload_failed:
                 phase = "upload"
-            print(f"vmkit: {phase} failed; logs: {directory}", file=sys.stderr)
+            if _report is not None:
+                _report["cleanup"] = "failed" if phase == "cleanup" else "completed"
+                if phase != "command":
+                    _report["phase"] = phase
+                _report["logs"] = {name: path for name in ("qemu", "serial")
+                                   if os.path.isfile(path := os.path.join(directory, name + ".log"))}
+            elif not success or phase == "cleanup":
+                print(f"vmkit: {phase} failed; logs: {directory}", file=sys.stderr)
 
 
 # ===================== SSH 编排 =====================
@@ -1681,22 +1689,35 @@ def _collect_spec(value):
     return remote, local
 
 
-def _run_cli(image, argv, timeout, copies=(), collects=()):
+def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False):
+    report = dict(ok=False, phase="image", returncode=None, stdout="", error=None,
+                  cleanup="not_needed", logs={}, collected=[])
     try:
-        with vm(image) as guest:
+        with vm(image, _report=report if as_json else None) as guest:
+            report["phase"] = "upload"
             for local, remote in copies:
                 guest.put(local, remote)
+            report["phase"] = "command"
             result = guest.run(argv, timeout=timeout)
-            sys.stdout.write(result.stdout)
+            report.update(returncode=result.returncode, stdout=result.stdout)
+            if not as_json:
+                sys.stdout.write(result.stdout)
+            report["phase"] = "collect"
             for remote, local in collects:
                 guest.get(remote, local)
-            return result.returncode
-    except Timeout as error:
-        print(f"run {image}: timeout: {error}", file=sys.stderr)
-        return 124
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f"run {image}: infrastructure: {error}", file=sys.stderr)
-        return 125
+                report["collected"].append(local)
+        rc = result.returncode
+        report.update(ok=rc == 0, phase="completed")
+    except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        timed_out = isinstance(error, Timeout)
+        rc = 124 if timed_out else 125
+        kind = "timeout" if timed_out else "infrastructure"
+        report["error"] = dict(code=kind, message=str(error))
+        if not as_json:
+            print(f"run {image}: {kind}: {error}", file=sys.stderr)
+    if as_json:
+        print(json.dumps(report))
+    return rc
 
 
 def _cli() -> int:
@@ -1716,11 +1737,12 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--copy LOCAL:/PATH]... [--collect /PATH:LOCAL]... [--timeout N] -- COMMAND [ARG ...]")
+    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [--copy LOCAL:/PATH]... [--collect /PATH:LOCAL]... [--timeout N] -- COMMAND [ARG ...]")
     rp.add_argument("--copy", type=_copy_spec, action="append", default=[], metavar="LOCAL:/PATH",
                     help="测试前上传普通文件到 guest 绝对路径, 可重复, 每个文件最多 8 MiB")
     rp.add_argument("--collect", type=_collect_spec, action="append", default=[], metavar="/PATH:LOCAL",
                     help="命令结束后收集普通文件至新路径, 可重复, 每个文件最多 8 MiB")
+    rp.add_argument("--json", action="store_true", help="输出一个 JSON 对象, 区分 guest 返回码与运行错误")
     rp.add_argument("image")
     rp.add_argument("--timeout", type=float, default=30, help="命令超时秒数, 默认 30")
 
@@ -1805,7 +1827,7 @@ def _cli() -> int:
             rp.error("expected -- COMMAND [ARG ...]")
         if not math.isfinite(ns.timeout) or ns.timeout <= 0:
             rp.error("--timeout must be positive and finite")
-        return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect)
+        return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json)
 
     ns = ap.parse_args(argv)
 

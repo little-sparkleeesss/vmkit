@@ -1,6 +1,7 @@
 """Disposable VM tests using mocked QEMU, overlay creation and serial I/O."""
 import base64
 import io
+import json
 from pathlib import Path
 import re
 import shlex
@@ -62,6 +63,45 @@ class RunTests(unittest.TestCase):
         self.assertNotIn("-daemonize", cmd)
         self.proc.wait.assert_called_once()
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def json_run(self, *options):
+        self.out.seek(0)
+        self.out.truncate()
+        with patch.object(sys, "argv", ["vmkit.py", "run", "demo", "--json", *options, "--", "test"]):
+            rc = vmkit._cli()
+        return rc, json.loads(self.out.getvalue())
+
+    def test_json_guest_status(self):
+        for self.rc in (0, 124, 125):
+            rc, report = self.json_run()
+            self.assertEqual(rc, self.rc)
+            self.assertEqual(report["returncode"], self.rc)
+            self.assertEqual(report["ok"], rc == 0)
+            self.assertEqual(report["phase"], "completed")
+            self.assertEqual(report["stdout"], "  out\ntext")
+            self.assertIsNone(report["error"])
+            self.assertEqual(report["cleanup"], "completed")
+            self.assertEqual(set(report["logs"]), {"qemu", "serial"} if rc else set())
+
+    def test_json_failures(self):
+        self.login.side_effect = vmkit.Timeout("boot")
+        rc, report = self.json_run()
+        self.assertEqual((rc, report["phase"], report["error"]["code"]), (124, "login", "timeout"))
+        self.assertIsNone(report["returncode"])
+        self.login.side_effect = None
+        self.rc = 7
+        with patch.object(vmkit.Guest, "get", side_effect=[None, RuntimeError("failed")]):
+            rc, report = self.json_run("--collect", "/a:one", "--collect", "/b:two")
+        self.assertEqual((rc, report["phase"], report["error"]["code"]), (125, "collect", "infrastructure"))
+        self.assertEqual(report["collected"], ["one"])
+        self.assertEqual((report["returncode"], report["stdout"]), (7, "  out\ntext"))
+        self.proc.wait.side_effect = subprocess.TimeoutExpired("qemu", 5)
+        rc, report = self.json_run()
+        self.assertEqual((rc, report["phase"], report["cleanup"]), (125, "cleanup", "failed"))
+        self.assertEqual(report["returncode"], 7)
+        self.spec["transport"] = "ssh"
+        rc, report = self.json_run()
+        self.assertEqual((rc, report["phase"], report["cleanup"]), (125, "image", "not_needed"))
 
     def test_copy(self):
         with patch.object(vmkit.Guest, "put") as put, patch.object(sys, "argv", [

@@ -27,6 +27,8 @@ python3 vmkit.py run alpine --collect /tmp/result:./result -- sh -c 'uname -a > 
 
 `--` 后按参数原样传递，管道等 shell 语法请显式使用 `sh -c`。`--timeout` 只限制命令执行，默认 30 秒。stdout 只输出命令的串口文本（合并 guest stdout 和 stderr）。退出码跟随 guest，vmkit 超时返回 124、运行环境错误返回 125，guest 也可能返回相同的值。失败时 stderr 提示阶段和保留的日志目录。成功后删除临时目录，无法确认 QEMU 退出时保留覆盖盘。串口日志可能含命令和输出，请按敏感数据处理。
 
+`python3 vmkit.py run alpine --json -- uname -r` 在参数解析成功后只向 stdout 输出一个 JSON 对象，进程退出码与文本模式相同。`ok` 表示命令和运行流程都成功。`phase` 为 `completed` 表示流程已完成，命令本身仍可能失败。`returncode` 和 `stdout` 是 guest 结果，未取得结果时分别为 `null` 和空字符串。`error` 为 `null` 时，即使返回码是 124 或 125 也来自 guest。vmkit 失败时 `error.code` 为 `timeout` 或 `infrastructure`，`error.message` 和 `phase` 说明原因及阶段。`cleanup` 为 `not_needed`、`completed` 或 `failed`，`logs` 列出保留的日志文件，`collected` 列出已发布的宿主机路径。收集或清理失败不会丢弃此前取得的 guest 结果。
+
 ```python
 import vmkit
 
