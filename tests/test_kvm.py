@@ -1,6 +1,7 @@
 """Opt in with VMKIT_TEST_IMAGE=alpine python3 tests/test_kvm.py -v."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,31 @@ class KVMTests(unittest.TestCase):
         if list(self.root.rglob("*.qcow2")) or list(self.root.rglob("*.sock")):
             self.fail(f"VM resources remain; inspect {self.root}")
         shutil.rmtree(self.root)
+
+    def test_named_instance(self):
+        def cli(action, *args):
+            args = list(args)
+            split = args.index('--') if '--' in args else len(args)
+            args[split:split] = ['--dir', str(self.root)]
+            return subprocess.run([sys.executable, 'vmkit.py', action, *args],
+                                  cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  check=True).stdout
+
+        try:
+            cli('up', 'alpine', '--name', 'dev')
+            rows = json.loads(cli('ps', '--json'))
+            self.assertEqual([(r['name'], r['status']) for r in rows], [('dev', 'running')])
+            full = cli('logs', 'dev')
+            self.assertTrue(full)
+            # Unix tail counts LF only. Serial redrawing can contain bare CR.
+            expected = b''.join(io.BytesIO(full).readlines()[-3:])
+            self.assertEqual(cli('logs', 'dev', '--tail', '3'), expected)
+            self.assertEqual(cli('logs', 'dev', '--tail', '0'), b'')
+            cli('logs', 'dev', '--qemu')
+            self.assertEqual(cli('exec', 'dev', '--', 'printf', 'ok'), b'ok')
+        finally:
+            cli('down', 'dev')
+        self.assertEqual(json.loads(cli('ps', '--json')), [])
 
     def cli(self, tmpdir, *args, cancel=None):
         tmpdir.mkdir()
