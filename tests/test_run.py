@@ -63,6 +63,64 @@ class RunTests(unittest.TestCase):
         self.proc.wait.assert_called_once()
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_copy(self):
+        with patch.object(vmkit.Guest, "put") as put, patch.object(sys, "argv", [
+                "vmkit.py", "run", "demo", "--copy", "app:/tmp/app", "--copy", "in:/tmp/in",
+                "--", "/tmp/app", "/tmp/in"]):
+            self.assertEqual(vmkit._cli(), 0)
+            self.assertEqual([c.args for c in put.call_args_list], [("app", "/tmp/app"), ("in", "/tmp/in")])
+            self.send.reset_mock()
+            put.side_effect = RuntimeError("upload failed")
+            self.assertEqual(vmkit._cli(), 125)
+            self.send.assert_not_called()
+            self.assertLogsOnly()
+
+    def test_binary_upload(self):
+        path = self.root / "input"
+        remote = "/tmp/a' $name"
+        data = bytes(range(256)) * 7
+        path.write_bytes(data)
+        path.chmod(0o751)
+        con = vmkit.Console("unused")
+        guest = vmkit.Guest(Mock(proc=self.proc), con, "unused")
+        sent = []
+        def drain(timeout, first_chunk):
+            self.assertTrue(first_chunk)
+            line = self.send.call_args.args[0]
+            con.buf.extend(b"key:end:0\r\n" if line == "." else b"key:ack\r\n")
+        with patch.object(vmkit.uuid, "uuid4", return_value=Mock(hex="key")), \
+                patch.object(con, "send", side_effect=sent.append), patch.object(con, "_drain", side_effect=drain):
+            guest.put(path, remote)
+            self.assertEqual(base64.b64decode(b"".join(sent)), data)
+            cmd = self.send.call_args_list[0].args[0]
+            script = base64.b64decode(re.search(r"printf %s (\S+)", cmd).group(1)).decode()
+            self.assertIn(shlex.quote(remote), script)
+            self.assertIn("chmod 711", script)
+            self.assertIn(vmkit.hashlib.sha256(data).hexdigest(), script)
+            sent.clear()
+            path.write_bytes(b"")
+            guest.put(path, remote)
+            self.assertEqual(sent, [])
+
+    def test_upload_failures(self):
+        path = self.root / "input"
+        path.touch()
+        con = vmkit.Console("unused")
+        guest = vmkit.Guest(Mock(proc=self.proc), con, "unused")
+        with patch.object(vmkit.uuid, "uuid4", return_value=Mock(hex="key")):
+            con.buf.extend(b"key:ack\r\nkey:end:1\r\n")
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                guest.put(path, "/tmp/out")
+            with patch("vmkit.time.monotonic", side_effect=[0, 2]):
+                with self.assertRaises(vmkit.Timeout):
+                    guest.put(path, "/tmp/out", timeout=1)
+        with self.assertRaises(ValueError):
+            guest.put(path, "relative")
+        with path.open("wb") as f:
+            f.truncate(8 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "8 MiB"):
+            guest.put(path, "/tmp/out")
+
     def test_nonzero(self):
         self.rc = 127
         self.assertEqual(self.cli("false"), 127)

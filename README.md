@@ -17,7 +17,10 @@ vmkit 是单文件库,三种方式任选:
 ```bash
 python3 vmkit.py run alpine -- uname -a
 python3 vmkit.py run alpine --timeout 60 -- sh -c 'uname -r && test -e /dev/net/tun'
+python3 vmkit.py run alpine --copy ./build/app:/tmp/app --copy ./input:/tmp/input -- /tmp/app /tmp/input
 ```
+
+`--copy` 可重复，依次通过串口上传单个普通文件，不需要网络或共享目录。guest 目标必须是绝对文件路径，父目录须已存在。每个文件最多 8 MiB，单独限时 900 秒，支持二进制及空文件。串口传输较慢，建议优先用于小文件。上传到同目录临时文件并校验 SHA-256 后才替换目标，失败则不执行测试命令。目标权限为 `0600` 加源文件的可执行位。guest 需要 `stty`、`mktemp`、`sha256sum` 等 Alpine 常用工具。
 
 `--` 后按参数原样传递，管道等 shell 语法请显式使用 `sh -c`。`--timeout` 只限制命令执行，默认 30 秒。stdout 只输出命令的串口文本（合并 guest stdout 和 stderr）。退出码跟随 guest，vmkit 超时返回 124、运行环境错误返回 125，guest 也可能返回相同的值。失败时 stderr 提示阶段和保留的日志目录。成功后删除临时目录，无法确认 QEMU 退出时保留覆盖盘。串口日志可能含命令和输出，请按敏感数据处理。
 
@@ -25,6 +28,7 @@ python3 vmkit.py run alpine --timeout 60 -- sh -c 'uname -r && test -e /dev/net/
 import vmkit
 
 with vmkit.vm("alpine") as guest:
+    guest.put("./build/app", "/tmp/app")
     result = guest.run(["uname", "-r"], check=True)
     print(result.stdout, end="")
     guest.run("test -e /dev/net/tun", timeout=10, check=True)

@@ -214,7 +214,7 @@ class Console:
                     raise
                 time.sleep(0.1)
 
-    def _drain(self, timeout: float) -> bytes:
+    def _drain(self, timeout: float, *, first_chunk: bool = False) -> bytes:
         end = time.monotonic() + timeout
         got = bytearray()
         while True:
@@ -235,6 +235,8 @@ class Console:
             got += chunk
             if self.log:
                 self.log.write(chunk); self.log.flush()
+            if first_chunk:
+                break
         if got:
             self.buf += got
         return bytes(got)
@@ -595,6 +597,74 @@ class Guest:
         self.console = console
         self.log_dir = log_dir
         self.failed = False
+        self.upload_failed = False
+
+    def put(self, local, remote: str, timeout: float = 900):
+        """通过串口上传单个普通文件, 校验 SHA-256 后替换目标文件."""
+        try:
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("expected a positive finite timeout")
+            if not remote.startswith("/") or remote.endswith("/") or "\0" in remote:
+                raise ValueError("expected an absolute guest file path")
+            if not os.path.isfile(local):
+                raise ValueError(f"not a regular file: {local}")
+            limit = 8 * 1024 * 1024
+            with open(local, "rb") as f:
+                info = os.fstat(f.fileno())
+                data = f.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("serial upload exceeds 8 MiB")
+            mode = 0o600 | (info.st_mode & 0o111)
+            self._upload(data, remote, mode, timeout)
+        except BaseException:
+            self.upload_failed = True
+            self.failed = True
+            raise
+
+    def _upload(self, data, remote, mode, timeout):
+        con = self.console
+        deadline = time.monotonic() + timeout
+        token = uuid.uuid4().hex
+        digest = hashlib.sha256(data).hexdigest()
+        # 每行等接收确认, 不超过 tty 缓冲. 准备就绪后才发送数据, 避免回显.
+        script = (
+            f'set -e; dst={shlex.quote(remote)}; test ! -d "$dst"; '
+            'tmp=$(mktemp "${dst}.XXXXXX"); old=$(stty -g); '
+            'trap \'stty "$old"; rm -f "$tmp"\' EXIT; stty -echo; '
+            f'printf "{token}:ack\\n"; '
+            '{ while IFS= read -r line; do [ "$line" = . ] && break; '
+            f'printf "%s\\n" "$line"; printf "{token}:ack\\n" >&2; done; }} | base64 -d >"$tmp"; '
+            f'sum=$(sha256sum <"$tmp"); test "${{sum%% *}}" = {digest}; '
+            f'chmod {mode:o} "$tmp"; mv -f "$tmp" "$dst"'
+        )
+        encoded = base64.b64encode(script.encode()).decode()
+        line = (f'v=$(printf %s {encoded} | base64 -d) && sh -c "$v"; '
+                f"printf '%s:end:%d\\n' {token} $?")
+        if len(line) >= 4096:
+            raise ValueError("guest path exceeds serial line limit")
+        marker = re.compile(token.encode() + rb":(ack|end:(\d+))\r?\n")
+
+        def wait(done=False):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Timeout(f"upload to {remote!r} timed out after {timeout}s")
+                _check_startup(self.machine, "upload")
+                match = marker.search(bytes(con.buf))
+                if match:
+                    del con.buf[:match.end()]
+                    if match.group(2) != (b"0" if done else None):
+                        raise RuntimeError(f"upload to {remote!r} failed (transfer or SHA-256 check); see serial.log")
+                    return
+                con._drain(min(0.5, remaining), first_chunk=True)
+
+        con.sendline(line)
+        wait()
+        for offset in range(0, len(data), 1536):
+            con.send(base64.b64encode(data[offset:offset + 1536]) + b"\n")
+            wait()
+        con.sendline(".")
+        wait(done=True)
 
     def run(self, command, timeout: float = 30, check: bool = False):
         """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
@@ -673,8 +743,8 @@ def vm(image: str):
         con = Console(sock, log_path=os.path.join(directory, "serial.log"))
         try:
             _build_login(machine, con)
-            phase = "command"
             guest = Guest(machine, con, directory)
+            phase = "command"
             yield guest
             success = not guest.failed
         finally:
@@ -696,6 +766,8 @@ def vm(image: str):
         except Exception as exc:
             raise RuntimeError(f"cleanup: {exc}; inspect {directory}") from exc
         if not success:
+            if phase == "command" and guest.upload_failed:
+                phase = "upload"
             print(f"vmkit: {phase} failed; logs: {directory}", file=sys.stderr)
 
 
@@ -1488,9 +1560,18 @@ def _exec_serial(sock: str, cmd: str) -> tuple[str, int]:
         con.close()
 
 
-def _run_cli(image, argv, timeout):
+def _copy_spec(value):
+    local, sep, remote = value.partition(":/")
+    if not local or not sep or not remote or remote.endswith("/"):
+        raise ValueError("expected LOCAL:/absolute/guest/path")
+    return local, "/" + remote
+
+
+def _run_cli(image, argv, timeout, copies=()):
     try:
         with vm(image) as guest:
+            for local, remote in copies:
+                guest.put(local, remote)
             result = guest.run(argv, timeout=timeout)
             sys.stdout.write(result.stdout)
             return result.returncode
@@ -1519,7 +1600,9 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--timeout N] -- COMMAND [ARG ...]")
+    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--copy LOCAL:/PATH]... [--timeout N] -- COMMAND [ARG ...]")
+    rp.add_argument("--copy", type=_copy_spec, action="append", default=[], metavar="LOCAL:/PATH",
+                    help="测试前上传普通文件到 guest 绝对路径, 可重复, 每个文件最多 8 MiB")
     rp.add_argument("image")
     rp.add_argument("--timeout", type=float, default=30, help="命令超时秒数, 默认 30")
 
@@ -1604,7 +1687,7 @@ def _cli() -> int:
             rp.error("expected -- COMMAND [ARG ...]")
         if not math.isfinite(ns.timeout) or ns.timeout <= 0:
             rp.error("--timeout must be positive and finite")
-        return _run_cli(ns.image, argv[split + 1:], ns.timeout)
+        return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy)
 
     ns = ap.parse_args(argv)
 
