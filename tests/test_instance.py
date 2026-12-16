@@ -68,6 +68,57 @@ class InstanceTests(unittest.TestCase):
         self.assert_clean()
         self.assertTrue((Path(record['logs']) / 'serial.log').exists())
 
+    def inspect(self, *args):
+        with patch.object(sys, 'argv', ['vmkit.py', *args, '--dir', str(self.directory)]), \
+                patch.object(sys, 'stdout', new_callable=io.StringIO) as out:
+            return vmkit._cli(), out.getvalue()
+
+    def test_ps(self):
+        self.assertEqual(self.cli('up'), 0)
+        (self.directory / 'other.pid').write_text('5678')
+        (self.directory / 'bad.vmkit.json').write_text('{')
+        with patch('vmkit._verified_pid') as verify, patch('vmkit.signal.pidfd_send_signal') as send:
+            verify.return_value.__enter__.return_value = 45
+            rc, text = self.inspect('ps', '--json')
+            self.assertEqual(rc, 0)
+            rows = json.loads(text)
+            self.assertEqual([(r['name'], r['status']) for r in rows], [('bad', 'unknown'), ('dev', 'running')])
+            verify.assert_called_once_with(1234, json.loads(self.state.read_text())['uuid'], 'dev')
+            verify.return_value.__enter__.return_value = None
+            self.assertIn('stopped', self.inspect('ps')[1])
+            verify.side_effect = RuntimeError('foreign PID')
+            self.assertEqual(json.loads(self.inspect('ps', '--json')[1])[1]['status'], 'unknown')
+            send.assert_not_called()
+        self.stop.assert_not_called()
+
+    def test_logs(self):
+        self.assertEqual(self.cli('up'), 0)
+        logs = Path(json.loads(self.state.read_text())['logs'])
+        (logs / 'qemu.log').write_text('one\ntwo\nthree')
+        (logs / 'serial.log').write_text('first\n' + 'x' * 70000 + '\nlast\n')
+        self.assertEqual(self.inspect('logs', 'dev', '--tail', '1'), (0, 'last\n'))
+        self.assertEqual(self.inspect('logs', 'dev', '--tail', '2'), (0, 'x' * 70000 + '\nlast\n'))
+        self.assertEqual(self.inspect('logs', 'dev', '--tail', '0'), (0, ''))
+        self.assertEqual(self.inspect('logs', 'dev', '--qemu', '--tail', '2'), (0, 'two\nthree'))
+        self.assertEqual(self.inspect('logs', 'dev', '--qemu'), (0, 'one\ntwo\nthree'))
+
+    def test_logs_reject_links_and_foreign_paths(self):
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        logs = Path(info['logs'])
+        (logs / 'serial.log').unlink()
+        (logs / 'serial.log').symlink_to('qemu.log')
+        self.assertEqual(self.inspect('logs', 'dev'), (125, ''))
+        logs.rename(self.directory / 'foreign')
+        logs.symlink_to('foreign')
+        self.assertEqual(self.inspect('logs', 'dev', '--qemu'), (125, ''))
+        info['logs'] = str(self.directory / 'foreign')
+        self.state.write_text(json.dumps(info))
+        self.assertEqual(self.inspect('logs', 'dev', '--qemu'), (125, ''))
+        self.state.rename(self.directory / 'record')
+        self.state.symlink_to('record')
+        self.assertEqual(self.inspect('logs', 'dev'), (125, ''))
+
     def test_rollback(self):
         self.login.side_effect = vmkit.Timeout('boot')
         self.assertEqual(self.cli('up'), 124)

@@ -1320,16 +1320,19 @@ register_builder("fedora-cloud", build_fedora_cloud)
 
 
 # ===================== VM 组生命周期 =====================
-def _stop_group_pid(pid, token, name):
+@contextmanager
+def _verified_pid(pid, token, name):
     # 先固定进程身份,再验证本次启动的 UUID. 不向裸 PID 或进程组发信号.
-    if type(pid) is not int or pid <= 1:
+    if type(pid) is not int or not 1 < pid <= 2147483647:
         raise ValueError(f"invalid PID: {pid!r}")
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
+        yield None
         return
     try:
         if select.select([fd], [], [], 0)[0]:
+            yield None
             return
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -1337,20 +1340,29 @@ def _stop_group_pid(pid, token, name):
         except FileNotFoundError:
             args = []
         if select.select([fd], [], [], 0)[0]:
+            yield None
             return
         pairs = list(zip(args, args[1:]))
         if (not args or os.path.basename(args[0]) != "qemu-system-x86_64"
                 or ("-uuid", token) not in pairs or ("-name", name) not in pairs):
             raise RuntimeError(f"cannot verify ownership of PID {pid}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _stop_group_pid(pid, token, name):
+    with _verified_pid(pid, token, name) as fd:
+        if fd is None:
+            return
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            signal.pidfd_send_signal(fd, sig)
+            try:
+                signal.pidfd_send_signal(fd, sig)
+            except ProcessLookupError:
+                return
             if select.select([fd], [], [], 5)[0]:
                 return
         raise Timeout(f"PID {pid} did not exit")
-    except ProcessLookupError:
-        return
-    finally:
-        os.close(fd)
 
 
 @contextmanager
@@ -1775,6 +1787,37 @@ def _valid_instance(name):
     return re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name) is not None
 
 
+@contextmanager
+def _instance_file(path, directory=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError('expected a private regular file')
+        yield f
+
+
+def _show_instances(directory, as_json):
+    rows = []
+    for filename in sorted(os.listdir(directory)) if os.path.exists(directory) else []:
+        if not filename.endswith('.vmkit.json'):
+            continue
+        name = filename.removesuffix('.vmkit.json')
+        if not _valid_instance(name):
+            continue
+        try:
+            rows.append(_Instance(name, directory).status())
+        except (OSError, ValueError, RuntimeError, RecursionError) as error:
+            rows.append(dict(name=name, image=None, pid=None, status='unknown', error=str(error)))
+    if as_json:
+        print(json.dumps(rows))
+    else:
+        print('NAME\tIMAGE\tPID\tSTATUS')
+        for row in rows:
+            print(row['name'], row['image'] or '-', row['pid'] or '-', row['status'], sep='\t')
+    return 0
+
+
 class _Instance:
     def __init__(self, name, directory):
         self.name = name
@@ -1805,6 +1848,7 @@ class _Instance:
                     raise FileExistsError(path)
             logs = tempfile.mkdtemp(dir=self.directory, prefix=self.name + '-')
             info = dict(name=self.name, directory=self.directory, image=image, logs=logs,
+                        logs_id=VMGroup._identity(logs, stat.S_IFDIR),
                         uuid=str(uuid.uuid4()), pid=None, socket=None, disk=None, ready=False)
             machine = QemuVM(self.name, serial_sock=self.sock, mem=spec['memory'], smp=spec['cpus'],
                              disks=[{'path': self.disk, 'format': 'qcow2'}],
@@ -1862,6 +1906,70 @@ class _Instance:
             finally:
                 if machine.logf:
                     machine.logf.close()
+
+    def read(self):
+        with _instance_file(self.state) as f:
+            raw = f.read(65537)
+            if len(raw) > 65536:
+                raise ValueError('oversized instance metadata')
+            info = json.loads(raw)
+        if (not isinstance(info, dict) or info.get('name') != self.name
+                or info.get('directory') != self.directory or not isinstance(info.get('image'), str)
+                or not _valid_instance(info['image']) or 'pid' not in info
+                or not isinstance(info.get('uuid'), str) or str(uuid.UUID(info['uuid'])) != info['uuid']):
+            raise ValueError('invalid instance metadata')
+        return info
+
+    def status(self):
+        info = self.read()
+        pid = info['pid']
+        state = 'starting' if info.get('starting') else 'stopped'
+        if pid is not None:
+            with _verified_pid(pid, info['uuid'], self.name) as fd:
+                if fd is not None:
+                    state = 'starting'
+                    if info.get('ready') is True:
+                        if (info.get('socket') != VMGroup._identity(self.sock, stat.S_IFSOCK)
+                                or info.get('disk') != VMGroup._identity(self.disk, stat.S_IFREG)):
+                            raise RuntimeError('instance file ownership changed')
+                        state = 'running'
+        return dict(name=self.name, image=info['image'], pid=pid, status=state)
+
+    def logs(self, qemu, tail):
+        info = self.read()
+        logs = info.get('logs')
+        if (not isinstance(logs, str) or os.path.dirname(logs) != self.directory
+                or not re.fullmatch(re.escape(self.name) + r'-[a-z0-9_]{8}', os.path.basename(logs))):
+            raise ValueError('invalid instance log directory')
+        fd = os.open(logs, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            if 'logs_id' in info and info['logs_id'] != [st.st_dev, st.st_ino]:
+                raise ValueError('instance log directory ownership changed')
+            with _instance_file('qemu.log' if qemu else 'serial.log', fd) as f:
+                if tail is not None:
+                    size = f.seek(0, os.SEEK_END)
+                    pos, needed = size, tail
+                    while pos and needed:
+                        start = max(0, pos - 65536)
+                        f.seek(start)
+                        block = f.read(pos - start)
+                        if pos == size:
+                            block = block.removesuffix(b'\n')
+                        count = block.count(b'\n')
+                        if count >= needed:
+                            pos = start + len(block.rsplit(b'\n', needed)[0]) + 1
+                            break
+                        needed -= count
+                        pos = start
+                    f.seek(pos)
+                import codecs
+                decoder = codecs.getincrementaldecoder('utf-8')('replace')
+                while chunk := f.read(65536):
+                    sys.stdout.write(decoder.decode(chunk))
+                sys.stdout.write(decoder.decode(b'', final=True))
+        finally:
+            os.close(fd)
 
     def down(self):
         if not os.path.lexists(self.directory):
@@ -1976,6 +2084,14 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    ps = sub.add_parser('ps', help='列出 up 创建的实例')
+    ps.add_argument('--dir', default='logs')
+    ps.add_argument('--json', action='store_true')
+    logs = sub.add_parser('logs', help='读取实例启动日志')
+    logs.add_argument('name')
+    logs.add_argument('--dir', default='logs')
+    logs.add_argument('--tail', type=int, metavar='N')
+    logs.add_argument('--qemu', action='store_true')
     up = sub.add_parser('up', help='启动独立串口实例并等登录就绪')
     up.add_argument('image')
     up.add_argument('--name', required=True)
@@ -2091,6 +2207,20 @@ def _cli() -> int:
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json)
 
     ns = ap.parse_args(argv)
+    if ns.cmd in ('ps', 'logs'):
+        if ns.cmd == 'logs' and (not _valid_instance(ns.name) or ns.tail is not None and ns.tail < 0):
+            logs.error('expected a valid instance name and non-negative tail count')
+        try:
+            if os.path.realpath(ns.dir) != os.path.abspath(ns.dir):
+                raise ValueError('instance directory cannot contain a symlink')
+            if ns.cmd == 'ps':
+                return _show_instances(ns.dir, ns.json)
+            _Instance(ns.name, ns.dir).logs(ns.qemu, ns.tail)
+            return 0
+        except (OSError, ValueError, RuntimeError, RecursionError) as error:
+            print(f'{ns.cmd}: {error}', file=sys.stderr)
+            return 125
+
     if ns.cmd in ('up', 'down'):
         if not _valid_instance(ns.name):
             ap.error('invalid instance name')

@@ -65,7 +65,15 @@ python3 vmkit.py down dev
 
 `up` 用独立 qcow2 覆盖盘启动无网卡的 Alpine 串口实例，等登录就绪后返回。`exec`、`cp` 结束不关机，`down` 停机并清理覆盖盘、串口和实例状态，可重复执行。每次启动的 QEMU 和串口启动日志保留在输出提示的独立目录。启动失败会尝试回滚。
 
-四个命令默认使用 `logs`，可用 `--dir DIR` 指定同一个可信、仅本用户可写的目录。不要修改、移动 `NAME.vmkit.json` 或覆盖盘，不要在运行中重建 base。`up` 和 `down` 使用目录互斥锁，并发冲突时请稍后重试。`down` 依赖 Linux pidfd 和可读的 `/proc/<pid>/cmdline`，不能确认归属时会报错而非按名称清理。`down` 不用于 `launch` 创建的 VMGroup。
+```bash
+python3 vmkit.py ps --json
+python3 vmkit.py logs dev --tail 50
+python3 vmkit.py logs dev --qemu
+```
+
+`ps` 只列当前实例目录下 `up` 的状态记录。`--json` 返回数组。`running` 表示已完成登录且进程和磁盘、串口身份匹配，不保证 guest 当前仍响应。`starting` 表示启动尚未完成，`stopped` 表示记录的进程已退出或没有 PID，`unknown` 表示状态损坏或无法确认归属。`logs` 默认读取串口启动日志，`--qemu` 改读 QEMU 日志，`--tail N` 只显示末尾 N 行。`down` 删除状态后请按启动时提示的目录直接查看保留的日志。
+
+这些命令默认使用 `logs`，可用 `--dir DIR` 指定同一个可信、仅本用户可写的目录。不要修改、移动 `NAME.vmkit.json` 或覆盖盘，不要在运行中重建 base。`up` 和 `down` 使用目录互斥锁，并发冲突时请稍后重试。`down` 依赖 Linux pidfd 和可读的 `/proc/<pid>/cmdline`，不能确认归属时会报错而非按名称清理。`down` 不用于 `launch` 创建的 VMGroup。
 
 ## 本地镜像与运行自检
 
