@@ -91,6 +91,46 @@ class InstanceTests(unittest.TestCase):
             send.assert_not_called()
         self.stop.assert_not_called()
 
+    def test_inspect(self):
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        info['keyfile'] = 'not-for-display'
+        self.state.write_text(json.dumps(info))
+        with patch('vmkit._verified_pid') as verify:
+            verify.return_value.__enter__.return_value = 43
+            rc, text = self.inspect('inspect', 'dev', '--json')
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(text), {
+                'name': 'dev', 'image': 'alpine', 'status': 'running', 'pid': 1234,
+                'socket': str(self.sock), 'disk': str(self.disk),
+                'logs': {k: str(Path(info['logs']) / (k + '.log')) for k in ('serial', 'qemu')},
+            })
+            verify.return_value.__enter__.return_value = None
+            rc, text = self.inspect('inspect', 'dev')
+            self.assertEqual(rc, 0)
+            self.assertIn('status: stopped', text)
+            self.assertNotIn('not-for-display', text)
+            self.assertNotIn(info['uuid'], text)
+            verify.side_effect = RuntimeError('not-for-display')
+            self.assertEqual(self.inspect('inspect', 'dev', '--json'), (125, ''))
+            self.assertNotIn('not-for-display', sys.stderr.getvalue())
+        self.stop.assert_not_called()
+
+    def test_inspect_missing_and_invalid(self):
+        self.assertEqual(self.inspect('inspect', 'dev', '--json'), (125, ''))
+        self.assertIn('not found', sys.stderr.getvalue())
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        info['logs'] = 'not-for-display'
+        self.state.write_text(json.dumps(info))
+        with patch('vmkit._verified_pid') as verify:
+            verify.return_value.__enter__.return_value = None
+            self.assertEqual(self.inspect('inspect', 'dev', '--json'), (125, ''))
+        self.state.write_text('{')
+        self.assertEqual(self.inspect('inspect', 'dev'), (125, ''))
+        self.assertIn('invalid', sys.stderr.getvalue())
+        self.assertNotIn('not-for-display', sys.stderr.getvalue())
+
     def test_logs(self):
         self.assertEqual(self.cli('up'), 0)
         logs = Path(json.loads(self.state.read_text())['logs'])

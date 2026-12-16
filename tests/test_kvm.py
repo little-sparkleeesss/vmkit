@@ -62,6 +62,12 @@ class KVMTests(unittest.TestCase):
             cli('up', 'alpine', '--name', 'dev')
             rows = json.loads(cli('ps', '--json'))
             self.assertEqual([(r['name'], r['status']) for r in rows], [('dev', 'running')])
+            details = json.loads(cli('inspect', 'dev', '--json'))
+            self.assertEqual({k: details[k] for k in rows[0]}, rows[0])
+            self.assertTrue(Path(details['socket']).is_socket())
+            self.assertTrue(Path(details['disk']).is_file())
+            for path in details['logs'].values():
+                self.assertTrue(Path(path).is_file())
             full = cli('logs', 'dev')
             self.assertTrue(full)
             # Unix tail counts LF only. Serial redrawing can contain bare CR.

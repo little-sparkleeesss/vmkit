@@ -67,9 +67,12 @@ python3 vmkit.py down dev
 
 ```bash
 python3 vmkit.py ps --json
+python3 vmkit.py inspect dev --json
 python3 vmkit.py logs dev --tail 50
 python3 vmkit.py logs dev --qemu
 ```
+
+`inspect NAME [--dir DIR] [--json]` 只读查询单个实例。JSON 返回 `name`、`image`、`status`、`pid`、`socket`、`disk` 和 `logs`（`serial`、`qemu`）。已不存在的资源路径显示为 `null`。状态记录缺失、损坏或无法确认归属时返回 125，错误写入 stderr，不输出原始状态或进程命令行。
 
 `ps` 只列当前实例目录下 `up` 的状态记录。`--json` 返回数组。`running` 表示已完成登录且进程和磁盘、串口身份匹配，不保证 guest 当前仍响应。`starting` 表示启动尚未完成，`stopped` 表示记录的进程已退出或没有 PID，`unknown` 表示状态损坏或无法确认归属。`logs` 默认读取串口启动日志，`--qemu` 改读 QEMU 日志，`--tail N` 只显示末尾 N 行。`down` 删除状态后请按启动时提示的目录直接查看保留的日志。
 

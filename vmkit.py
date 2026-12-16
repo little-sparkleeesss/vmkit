@@ -1920,8 +1920,9 @@ class _Instance:
             raise ValueError('invalid instance metadata')
         return info
 
-    def status(self):
-        info = self.read()
+    def status(self, info=None):
+        if info is None:
+            info = self.read()
         pid = info['pid']
         state = 'starting' if info.get('starting') else 'stopped'
         if pid is not None:
@@ -1935,8 +1936,30 @@ class _Instance:
                         state = 'running'
         return dict(name=self.name, image=info['image'], pid=pid, status=state)
 
-    def logs(self, qemu, tail):
+    def inspect(self):
         info = self.read()
+        row = self.status(info)
+        for key, path, kind in (('socket', self.sock, stat.S_IFSOCK), ('disk', self.disk, stat.S_IFREG)):
+            if key not in info:
+                raise ValueError('incomplete instance metadata')
+            row[key] = None
+            if os.path.lexists(path):
+                if info[key] != VMGroup._identity(path, kind):
+                    raise RuntimeError('instance file ownership changed')
+                row[key] = path
+        row['logs'] = {}
+        with self._log_directory(info) as fd:
+            for key in ('serial', 'qemu'):
+                filename = key + '.log'
+                try:
+                    with _instance_file(filename, fd):
+                        row['logs'][key] = os.path.join(info['logs'], filename)
+                except FileNotFoundError:
+                    row['logs'][key] = None
+        return row
+
+    @contextmanager
+    def _log_directory(self, info):
         logs = info.get('logs')
         if (not isinstance(logs, str) or os.path.dirname(logs) != self.directory
                 or not re.fullmatch(re.escape(self.name) + r'-[a-z0-9_]{8}', os.path.basename(logs))):
@@ -1946,6 +1969,12 @@ class _Instance:
             st = os.fstat(fd)
             if 'logs_id' in info and info['logs_id'] != [st.st_dev, st.st_ino]:
                 raise ValueError('instance log directory ownership changed')
+            yield fd
+        finally:
+            os.close(fd)
+
+    def logs(self, qemu, tail):
+        with self._log_directory(self.read()) as fd:
             with _instance_file('qemu.log' if qemu else 'serial.log', fd) as f:
                 if tail is not None:
                     size = f.seek(0, os.SEEK_END)
@@ -1968,8 +1997,6 @@ class _Instance:
                 while chunk := f.read(65536):
                     sys.stdout.write(decoder.decode(chunk))
                 sys.stdout.write(decoder.decode(b'', final=True))
-        finally:
-            os.close(fd)
 
     def down(self):
         if not os.path.lexists(self.directory):
@@ -2084,6 +2111,10 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    inspect = sub.add_parser('inspect', help='查看单个串口实例的状态和路径')
+    inspect.add_argument('name')
+    inspect.add_argument('--dir', default='logs')
+    inspect.add_argument('--json', action='store_true')
     ps = sub.add_parser('ps', help='列出 up 创建的实例')
     ps.add_argument('--dir', default='logs')
     ps.add_argument('--json', action='store_true')
@@ -2207,7 +2238,9 @@ def _cli() -> int:
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json)
 
     ns = ap.parse_args(argv)
-    if ns.cmd in ('ps', 'logs'):
+    if ns.cmd in ('ps', 'logs', 'inspect'):
+        if ns.cmd == 'inspect' and not _valid_instance(ns.name):
+            inspect.error('invalid instance name')
         if ns.cmd == 'logs' and (not _valid_instance(ns.name) or ns.tail is not None and ns.tail < 0):
             logs.error('expected a valid instance name and non-negative tail count')
         try:
@@ -2215,10 +2248,25 @@ def _cli() -> int:
                 raise ValueError('instance directory cannot contain a symlink')
             if ns.cmd == 'ps':
                 return _show_instances(ns.dir, ns.json)
-            _Instance(ns.name, ns.dir).logs(ns.qemu, ns.tail)
+            instance = _Instance(ns.name, ns.dir)
+            if ns.cmd == 'logs':
+                instance.logs(ns.qemu, ns.tail)
+                return 0
+            row = instance.inspect()
+            if ns.json:
+                print(json.dumps(row))
+            else:
+                for key in ('name', 'image', 'status', 'pid', 'socket', 'disk'):
+                    print(f"{key}: {row[key] or '-'}")
+                for key, path in row['logs'].items():
+                    print(f"{key}.log: {path or '-'}")
             return 0
         except (OSError, ValueError, RuntimeError, RecursionError) as error:
-            print(f'{ns.cmd}: {error}', file=sys.stderr)
+            if ns.cmd == 'inspect':
+                reason = 'instance or resource not found' if isinstance(error, FileNotFoundError) else 'invalid or unverifiable instance'
+                print(f'inspect {ns.name}: {reason}', file=sys.stderr)
+            else:
+                print(f'{ns.cmd}: {error}', file=sys.stderr)
             return 125
 
     if ns.cmd in ('up', 'down'):
