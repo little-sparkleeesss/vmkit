@@ -71,7 +71,10 @@ python3 vmkit.py inspect dev --json
 python3 vmkit.py logs dev --tail 50
 python3 vmkit.py logs dev --qemu
 python3 vmkit.py wait dev --for running --timeout 60
+python3 vmkit.py gc --json
 ```
+
+`gc [--dir DIR] [--json]` 默认只预览，确认后显式加 `--apply` 才执行。只清理已完成启动、进程确认退出、文件归属一致的 `up` 实例。执行前在目录锁内重新核对状态和资源，删除临时盘、串口及实例记录，保留日志。不发送信号，不扫描无状态资源或 VMGroup。启动中、运行中、状态损坏、归属不明或目录忙时跳过。JSON 返回数组，每项包含 `name`、`action`（`would_remove`、`removed`、`skipped` 或 `failed`）和 `reason`。跳过不算错误，执行清理失败返回 125。
 
 `wait NAME [--dir DIR] [--for running|stopped] [--timeout N]` 默认等 `running`，限时 120 秒。它检查实例记录和进程身份，不占用串口，不探测 guest 当前响应。`stopped` 表示已确认记录的进程退出，或实例记录和磁盘、串口均已消失。等待期间若已观察到实例被同名新实例替换，或无法确认归属，返回 125。达到目标返回 0，超时返回 124。
 

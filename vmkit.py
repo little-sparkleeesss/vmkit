@@ -1797,18 +1797,50 @@ def _instance_file(path, directory=None):
         yield f
 
 
+def _instances(directory):
+    for filename in sorted(os.listdir(directory)) if os.path.exists(directory) else []:
+        if filename.endswith('.vmkit.json'):
+            name = filename.removesuffix('.vmkit.json')
+            if _valid_instance(name):
+                yield _Instance(name, directory)
+
+
+def _gc_instances(directory, apply, as_json):
+    rows = []
+    for instance in _instances(directory):
+        cleaning = False
+        try:
+            info = instance.read()
+            reason = instance.gc_skip_reason(info)
+            if not reason and apply:
+                with _directory_lock(directory, flags=os.O_NOFOLLOW):
+                    current = instance.read()
+                    if current != info:
+                        reason = 'state changed'
+                    else:
+                        reason = instance.gc_skip_reason(current)
+                        if not reason:
+                            cleaning = True
+                            instance._cleanup(current)
+            action = 'skipped' if reason else ('removed' if apply else 'would_remove')
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            action, reason = ('failed', 'cleanup failed') if cleaning else ('skipped', 'unverified or busy')
+        rows.append(dict(name=instance.name, action=action, reason=reason))
+    if as_json:
+        print(json.dumps(rows))
+    else:
+        for row in rows:
+            print(row['name'], row['action'], row['reason'] or '', sep='\t')
+    return 125 if any(row['action'] == 'failed' for row in rows) else 0
+
+
 def _show_instances(directory, as_json):
     rows = []
-    for filename in sorted(os.listdir(directory)) if os.path.exists(directory) else []:
-        if not filename.endswith('.vmkit.json'):
-            continue
-        name = filename.removesuffix('.vmkit.json')
-        if not _valid_instance(name):
-            continue
+    for instance in _instances(directory):
         try:
-            rows.append(_Instance(name, directory).status())
+            rows.append(instance.status())
         except (OSError, ValueError, RuntimeError, RecursionError) as error:
-            rows.append(dict(name=name, image=None, pid=None, status='unknown', error=str(error)))
+            rows.append(dict(name=instance.name, image=None, pid=None, status='unknown', error=str(error)))
     if as_json:
         print(json.dumps(rows))
     else:
@@ -1826,6 +1858,28 @@ class _Instance:
         self.state = prefix + '.vmkit.json'
         self.disk = prefix + '.qcow2'
         self.sock = prefix + '.sock'
+
+    def gc_skip_reason(self, info):
+        # pid=None 也可能处于创建或回滚中. 只回收已完成启动且确认退出的实例.
+        if info.get('ready') is not True or info.get('starting') is not False or info['pid'] is None:
+            return 'incomplete startup or shutdown'
+        if self.status(info)['status'] != 'stopped':
+            return 'running'
+        for key in ('disk', 'socket', 'logs_id'):
+            identity = info.get(key)
+            if (not isinstance(identity, list) or len(identity) != 2
+                    or not all(type(n) is int and n >= 0 for n in identity)):
+                return 'invalid identity'
+        with self._log_directory(info):
+            pass
+        # 在删除任一文件前先验证全部剩余资源. QEMU 退出时可能已删除串口.
+        for path, key, kind in ((self.disk, 'disk', stat.S_IFREG), (self.sock, 'socket', stat.S_IFSOCK)):
+            try:
+                if VMGroup._identity(path, kind) != info[key] or os.lstat(path).st_nlink != 1:
+                    return 'ownership conflict'
+            except FileNotFoundError:
+                pass
+        return None
 
     def _cleanup(self, info):
         for path, key, kind in ((self.sock, 'socket', stat.S_IFSOCK), (self.disk, 'disk', stat.S_IFREG)):
@@ -2167,6 +2221,10 @@ def _cli() -> int:
     inspect.add_argument('name')
     inspect.add_argument('--dir', default='logs')
     inspect.add_argument('--json', action='store_true')
+    gc = sub.add_parser('gc', allow_abbrev=False, help='预览已停止实例的清理计划')
+    gc.add_argument('--dir', default='logs')
+    gc.add_argument('--json', action='store_true')
+    gc.add_argument('--apply', action='store_true', help='在重新核对归属后清理, 保留日志')
     ps = sub.add_parser('ps', help='列出 up 创建的实例')
     ps.add_argument('--dir', default='logs')
     ps.add_argument('--json', action='store_true')
@@ -2290,7 +2348,7 @@ def _cli() -> int:
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json)
 
     ns = ap.parse_args(argv)
-    if ns.cmd in ('ps', 'logs', 'inspect', 'wait'):
+    if ns.cmd in ('ps', 'logs', 'inspect', 'wait', 'gc'):
         if ns.cmd == 'wait' and (not _valid_instance(ns.name) or not math.isfinite(ns.timeout) or ns.timeout <= 0):
             wait.error('expected a valid instance name and a positive finite timeout')
         if ns.cmd == 'inspect' and not _valid_instance(ns.name):
@@ -2300,6 +2358,8 @@ def _cli() -> int:
         try:
             if os.path.realpath(ns.dir) != os.path.abspath(ns.dir):
                 raise ValueError('instance directory cannot contain a symlink')
+            if ns.cmd == 'gc':
+                return _gc_instances(ns.dir, ns.apply, ns.json)
             if ns.cmd == 'ps':
                 return _show_instances(ns.dir, ns.json)
             instance = _Instance(ns.name, ns.dir)

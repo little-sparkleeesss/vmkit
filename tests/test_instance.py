@@ -91,6 +91,61 @@ class InstanceTests(unittest.TestCase):
             send.assert_not_called()
         self.stop.assert_not_called()
 
+    def test_gc_preview_apply(self):
+        self.assertEqual(self.cli('up'), 0)
+        logs = Path(json.loads(self.state.read_text())['logs'])
+        other = [self.directory / f for f in ('vms.json', 'vms.pid', 'other.sock', 'other.qcow2')]
+        for path in other:
+            path.write_text('keep')
+        with patch('vmkit._verified_pid') as verify, patch('vmkit.signal.pidfd_send_signal') as send:
+            verify.return_value.__enter__.return_value = None
+            rc, text = self.inspect('gc', '--json')
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(text), [dict(name='dev', action='would_remove', reason=None)])
+            self.assertTrue(all(p.exists() for p in (self.disk, self.sock, self.state)))
+            with self.assertRaises(SystemExit):
+                self.inspect('gc', '--app')
+            self.sock.unlink()
+            rc, text = self.inspect('gc', '--apply', '--json')
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(text)[0]['action'], 'removed')
+            self.assert_clean()
+            self.assertTrue((logs / 'serial.log').exists())
+            self.assertTrue(all(p.read_text() == 'keep' for p in other))
+            self.assertEqual(json.loads(self.inspect('gc', '--apply', '--json')[1]), [])
+            send.assert_not_called()
+            self.stop.assert_not_called()
+
+    def test_gc_skips(self):
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        def skipped():
+            rc, text = self.inspect('gc', '--apply', '--json')
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(text)[0]['action'], 'skipped')
+            self.assertTrue(all(p.exists() for p in (self.disk, self.sock, self.state)))
+        with patch('vmkit._verified_pid') as verify:
+            for raw in ('{', json.dumps(dict(info, starting=True)), json.dumps(dict(info, pid=None))):
+                self.state.write_text(raw)
+                skipped()
+            verify.assert_not_called()
+            self.state.write_text(json.dumps(info))
+            verify.return_value.__enter__.return_value = 42
+            skipped()
+            verify.side_effect = RuntimeError('unknown')
+            skipped()
+            verify.side_effect = None
+            verify.return_value.__enter__.return_value = None
+            with vmkit._directory_lock(self.directory):
+                skipped()
+            with patch.object(vmkit._Instance, 'read', side_effect=[info, dict(info, uuid=str(vmkit.uuid.uuid4()))]):
+                skipped()
+            self.disk.rename(self.directory / 'saved')
+            self.disk.write_text('foreign')
+            skipped()
+            self.assertEqual(self.disk.read_text(), 'foreign')
+            self.stop.assert_not_called()
+
     def test_wait_concurrent_up(self):
         self.assertEqual(self.cli('up'), 0)
         record = json.loads(self.state.read_text())
