@@ -10,6 +10,23 @@ vmkit 是单文件库,三种方式任选:
 - 把本目录加入 `PYTHONPATH`(或 `sys.path.insert`),再 `import vmkit`;
 - 或作为 **git submodule** 引入(见各项目自身说明)。
 
+## 本地镜像与运行自检
+
+```bash
+python3 vmkit.py doctor
+python3 vmkit.py doctor --image alpine --json
+```
+
+不指定镜像时检查 `qemu-system-x86_64`、`qemu-img` 和 `/dev/kvm` 读写权限。指定镜像时还会校验镜像描述和文件可读性，仅 SSH 镜像需要 `ssh`。不需要构建工具或 ISO，不启动 VM，不验证磁盘内容或 guest 登录。全部通过退出 `0`，检查失败退出 `1`。`--json` 输出一个包含 `ok` 和 `checks` 的对象，每项有 `name`、`ok`、`detail`。
+
+把已有镜像的描述放在当前工作目录的 `images/<name>/image.json`。例如 `images/alpine/image.json`：
+
+```json
+{"disk":"base.raw", "format":"raw", "transport":"serial", "memory":256, "cpus":1}
+```
+
+`disk`、`format`（`raw` 或 `qcow2`）、`transport`（`serial` 或 `ssh`）必填。`memory`（MiB）和 `cpus` 默认分别为 256 和 1。SSH 镜像可以设置 `user`（默认 `root`）和 `keyfile`（仅填路径，不要写入私钥内容）。`disk` 和 `keyfile` 的相对路径以描述文件所在目录为准。Python 可用 `vmkit.load_image("alpine")` 获取解析后的字典。
+
 ## 配置(.env)
 机器/敏感配置(如 ISO 路径)经 `.env` 提供,**不入库**:
 1. `cp .example.env .env`,填入本机实际值;

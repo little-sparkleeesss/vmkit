@@ -71,6 +71,64 @@ class Timeout(Exception):
     pass
 
 
+# ===================== 本地镜像与运行环境检查 =====================
+def load_image(name: str, images_dir: str = "images") -> dict:
+    """读取本地镜像描述并解析路径. 不构建镜像, 不启动 VM."""
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
+        raise ValueError(f"invalid image name: {name!r}")
+    directory = os.path.abspath(os.path.join(images_dir, name))
+    path = os.path.join(directory, "image.json")
+    with open(path, encoding="utf-8") as f:
+        image = json.load(f)
+    if not isinstance(image, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    if image.setdefault("name", name) != name:
+        raise ValueError(f"{path}: name must match directory {name}")
+    for key, choices in (("format", ("raw", "qcow2")), ("transport", ("serial", "ssh"))):
+        if image.get(key) not in choices:
+            raise ValueError(f"{path}: {key} must be {' or '.join(choices)}")
+    for key, default in (("memory", 256), ("cpus", 1)):
+        value = image.setdefault(key, default)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{path}: {key} must be a positive integer")
+    files = ["disk"]
+    if image["transport"] == "ssh":
+        user = image.setdefault("user", "root")
+        if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", user):
+            raise ValueError(f"{path}: invalid SSH user")
+        if "keyfile" in image:
+            files.append("keyfile")
+    for key in files:
+        value = image.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{path}: {key} must be a non-empty path")
+        image[key] = os.path.abspath(os.path.join(directory, value))
+        if not os.path.isfile(image[key]) or not os.access(image[key], os.R_OK):
+            raise ValueError(f"{path}: {key} is not a readable file: {image[key]}")
+    return image
+
+
+def doctor(image: str | None = None) -> dict:
+    """只检查一次性 VM 运行依赖, 不检查构建工具或连接 guest."""
+    checks = []
+    tools = ["qemu-system-x86_64", "qemu-img"]
+    if image is not None:
+        try:
+            spec = load_image(image)
+        except (OSError, ValueError) as error:
+            checks.append(dict(name="image", ok=False, detail=str(error)))
+        else:
+            checks.append(dict(name="image", ok=True, detail=f"{image} ({spec['transport']})"))
+            if spec["transport"] == "ssh":
+                tools.append("ssh")
+    for tool in tools:
+        path = shutil.which(tool)
+        checks.append(dict(name=tool, ok=bool(path), detail=path or "not found in PATH"))
+    kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+    checks.append(dict(name="kvm", ok=kvm, detail="/dev/kvm" if kvm else "need read/write access to /dev/kvm"))
+    return {"ok": all(item["ok"] for item in checks), "checks": checks}
+
+
 # ===================== 串口驱动 =====================
 class Console:
     """连一个 QEMU unix-socket 串口,提供 expect/send。"""
@@ -1273,6 +1331,10 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    dp = sub.add_parser("doctor", help="检查运行依赖和可选的本地镜像")
+    dp.add_argument("--image", metavar="NAME", help="检查 images/NAME/image.json 及对应传输工具")
+    dp.add_argument("--json", action="store_true", help="输出 JSON 检查结果")
+
     # qemu start/stop/status(zfs-compat 调用面)
     p = sub.add_parser("qemu", help="QEMU VM 生命周期(qcow2/hostfwd/q35 等 via spec json)")
     qsub = p.add_subparsers(dest="qcmd", required=True)
@@ -1343,6 +1405,15 @@ def _cli() -> int:
         pp.add_argument("--timeout", type=float, default=120.0)
 
     ns = ap.parse_args(argv)
+
+    if ns.cmd == "doctor":
+        report = doctor(ns.image)
+        if ns.json:
+            print(json.dumps(report))
+        else:
+            for item in report["checks"]:
+                print(f"{'PASS' if item['ok'] else 'FAIL'}  {item['name']}: {item['detail']}")
+        return 0 if report["ok"] else 1
 
     if ns.cmd == "qemu":
         if ns.qcmd == "start":
