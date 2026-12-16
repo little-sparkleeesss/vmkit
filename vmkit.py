@@ -828,6 +828,69 @@ def _stop_foreground(machine):
             machine.logf.close()
 
 
+class _RunUploads:
+    block = 65536
+
+    def __init__(self, copies, mode, kernel):
+        self.files = []
+        total = 0
+        for local, remote in copies:
+            if not remote.startswith('/') or remote.endswith('/') or '\0' in remote:
+                raise ValueError('expected an absolute guest file path')
+            st = os.stat(local)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 8 * 1024 * 1024:
+                raise ValueError(f'expected a regular file <= 8 MiB: {local}')
+            total += st.st_size
+            if total > 64 * 1024 * 1024:
+                raise ValueError('combined uploads exceed 64 MiB')
+            self.files.append((local, remote, st.st_size))
+        self.disk = bool(copies) and (mode == 'disk' or (mode == 'auto' and kernel is None and total >= self.block))
+        self.marker = uuid.uuid4().hex if self.disk else None
+        self.entries = []
+
+    def pack(self, path):
+        with open(path, 'xb') as out:
+            out.write(self.marker.encode().ljust(self.block, b'\0'))
+            for local, remote, size in self.files:
+                with open(local, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as src:
+                    st = os.fstat(src.fileno())
+                    if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+                        raise ValueError(f'upload source changed: {local}')
+                    data = src.read(size + 1)
+                    if len(data) != size:
+                        raise ValueError(f'upload source changed: {local}')
+                self.entries.append((remote, out.tell() // self.block, size,
+                                     hashlib.sha256(data).hexdigest(), 0o600 | (st.st_mode & 0o111)))
+                out.write(data)
+                out.write(b'\0' * (-size % self.block))
+
+    def deliver(self, guest, signals):
+        if not self.disk:
+            for local, remote, _ in self.files:
+                guest.put(local, remote)
+                signals.check()
+            return
+        try:
+            for remote, offset, size, digest, mode in self.entries:
+                count = (size + self.block - 1) // self.block
+                script = (
+                    'set -e; test "$(cat /sys/block/vdb/ro)" = 1; '
+                    f'test "$(dd if=/dev/vdb bs=32 count=1 2>/dev/null)" = {self.marker}; '
+                    f'dst={shlex.quote(remote)}; test ! -d "$dst"; '
+                    'tmp=$(mktemp "${dst}.XXXXXX"); trap \'rm -f "$tmp"\' EXIT; '
+                    f'dd if=/dev/vdb bs={self.block} skip={offset} count={count} 2>/dev/null '
+                    f'| head -c {size} >"$tmp"; test "$(stat -c %s "$tmp")" = {size}; '
+                    f'sum=$(sha256sum <"$tmp"); test "${{sum%% *}}" = {digest}; '
+                    f'chmod {mode:o} "$tmp"; mv -f "$tmp" "$dst"'
+                )
+                if guest.run(script, timeout=900).returncode:
+                    raise RuntimeError(f'disk upload to {remote!r} failed; check read-only vdb, marker, size and SHA-256')
+                signals.check()
+        except BaseException:
+            guest.failed = guest.upload_failed = True
+            raise
+
+
 def _kernel_args(kernel, initrd, append):
     if kernel is None:
         if initrd is not None or append is not None:
@@ -848,7 +911,7 @@ def _kernel_args(kernel, initrd, append):
 
 @contextmanager
 def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _report=None, _signals=None,
-       _node=None):
+       _node=None, _uploads=None):
     """使用只读 base 及临时覆盖盘, 不启用默认网卡. 异常或命令失败时保留日志."""
     spec = load_image(image)
     if spec["transport"] != "serial":
@@ -865,7 +928,13 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
     machine._run_signals = _signals
     phase = "overlay"
     success = False
+    upload_path = os.path.join(directory, 'uploads.raw')
     try:
+        if _uploads and _uploads.disk:
+            phase = 'upload'
+            _uploads.pack(upload_path)
+            machine.disks.append(dict(path=upload_path, format='raw', index=1, extra='readonly=on'))
+            phase = 'overlay'
         create_overlay(spec["disk"], disk, backing_format=spec["format"])
         if _signals:
             _signals.check()
@@ -892,7 +961,14 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
         raise
     finally:
         try:
-            _stop_foreground(machine)
+            try:
+                _stop_foreground(machine)
+            finally:
+                if _uploads and _uploads.disk:
+                    try:
+                        os.unlink(upload_path)
+                    except FileNotFoundError:
+                        pass
             if success:
                 shutil.rmtree(directory)
             else:
@@ -1893,17 +1969,20 @@ class _RunSignals:
             self.check()
 
 
-def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False, *, kernel=None, initrd=None, append=None):
+def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False, *, kernel=None, initrd=None,
+             append=None, upload_mode='auto'):
     report = dict(ok=False, phase="image", returncode=None, stdout="", error=None,
                   cleanup="not_needed", logs={}, collected=[])
     try:
+        report['phase'] = 'upload'
+        uploads = _RunUploads(copies, upload_mode, kernel)
+        report['phase'] = 'image'
         with _RunSignals() as signals, vm(image, kernel=kernel, initrd=initrd, append=append,
-                                         _report=report if as_json else None, _signals=signals) as guest:
+                                         _report=report if as_json else None, _signals=signals,
+                                         _uploads=uploads) as guest:
             signals.check()
             report["phase"] = "upload"
-            for local, remote in copies:
-                guest.put(local, remote)
-                signals.check()
+            uploads.deliver(guest, signals)
             report["phase"] = "command"
             result = guest.run(argv, timeout=timeout)
             report.update(returncode=result.returncode, stdout=result.stdout)
@@ -2452,6 +2531,8 @@ def _cli() -> int:
     cp.add_argument('dst')
 
     rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [--cp SRC DST]... [--kernel FILE [--initrd FILE] --append CMDLINE] [--timeout N] -- COMMAND [ARG ...]")
+    rp.add_argument('--upload-mode', choices=('auto', 'serial', 'disk'), default='auto',
+                    help='上传方式: auto 默认在无自定义内核且合计至少 64 KiB 时使用只读数据盘')
     rp.add_argument('--kernel', help='从宿主机内核文件直接启动, 需显式指定 --append')
     rp.add_argument('--initrd', help='可选的宿主机 initramfs 文件, 需 --kernel')
     rp.add_argument('--append', help='完整内核命令行, 指定实际 root 和 console=ttyS0')
@@ -2553,6 +2634,8 @@ def _cli() -> int:
                 rp.error(f'--cp guest must be {ns.image}:/PATH')
             (ns.collect if download else ns.copy).append(paths)
         boot = {key: getattr(ns, key) for key in ('kernel', 'initrd', 'append') if getattr(ns, key) is not None}
+        if ns.upload_mode != 'auto':
+            boot['upload_mode'] = ns.upload_mode
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json, **boot)
 
     ns = ap.parse_args(argv)

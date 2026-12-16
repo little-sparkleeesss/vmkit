@@ -176,6 +176,27 @@ class KVMTests(unittest.TestCase):
             ping(client, '192.0.2.5', 1)
             ping(other, '192.0.2.2', 1)
 
+    def test_disk_upload(self):
+        src = self.root / 'binary'
+        src.write_bytes(os.urandom(65537))
+        src.chmod(0o751)
+        empty = self.root / 'empty'
+        empty.touch()
+        dest = "/tmp/a' b"
+        rc, report = self.cli(self.root / 'disk',
+                              '--cp', str(empty), 'alpine:' + dest,
+                              '--cp', str(src), 'alpine:' + dest,
+                              '--cp', str(empty), 'alpine:/tmp/empty',
+                              '--', 'sh', '-ec', 'test "$(cat /sys/block/vdb/ro)" = 1; '
+                              'test -f /tmp/empty && test ! -s /tmp/empty || exit 1; '
+                              'stat -c %a "$1"; sha256sum <"$1"', 'sh', dest)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(report['stdout'].split(), ['711', sha256(src), '-'])
+        rc, report = self.cli(self.root / 'bad', '--cp', str(src), 'alpine:/missing/data',
+                              '--', 'printf', 'unexpected')
+        self.assertEqual((rc, report['phase'], report['returncode']), (125, 'upload', None))
+        self.assertFalse(list(self.root.rglob('uploads.raw')))
+
     def test_parallel_binary_roundtrips(self):
         def roundtrip(status):
             src = self.root / f"input-{status}"

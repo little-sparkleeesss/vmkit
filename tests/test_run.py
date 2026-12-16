@@ -136,16 +136,76 @@ class RunTests(unittest.TestCase):
         rc, report = self.json_run()
         self.assertEqual((rc, report["phase"], report["cleanup"]), (125, "image", "not_needed"))
 
+    def test_disk_upload(self):
+        src, empty = self.root / 'app', self.root / 'empty'
+        data = bytes(range(256)) * 256 + b'!'
+        src.write_bytes(data)
+        src.chmod(0o751)
+        empty.touch()
+        def check_disk(*args):
+            cmd = self.popen.call_args.args[0]
+            self.assertEqual(cmd.count('-drive'), 2)
+            disk, = self.root.glob('*/uploads.raw')
+            self.assertIn(f'file={disk},if=virtio,format=raw,index=1,readonly=on', cmd)
+            content = disk.read_bytes()
+            self.assertEqual(len(content), 3 * 65536)
+            self.assertEqual(content[65536:65536 + len(data)], data)
+            self.marker = content[:32].decode()
+        self.login.side_effect = check_disk
+        with patch.object(vmkit.Guest, 'run', return_value=Mock(returncode=0, stdout='ok')) as run:
+            rc, report = self.json_run('--cp', str(src), "demo:/tmp/a'b", '--cp', str(empty), 'demo:/tmp/z')
+            self.assertEqual((rc, report['stdout']), (0, 'ok'))
+            first, second, command = [c.args[0] for c in run.call_args_list]
+            for part in (self.marker, '/sys/block/vdb/ro', 'chmod 711', shlex.quote("/tmp/a'b"),
+                         vmkit.hashlib.sha256(data).hexdigest(), 'skip=1 count=2', 'head -c 65537'):
+                self.assertIn(part, first)
+            self.assertIn('head -c 0', second)
+            self.assertIn(vmkit.hashlib.sha256(b'').hexdigest(), second)
+            self.assertEqual(command, ['test'])
+        self.assertFalse(list(self.root.rglob('uploads.raw')))
+
+    def test_disk_failure_and_limits(self):
+        path = self.root / 'input'
+        path.write_bytes(b'x')
+        args = ('--cp', str(path), 'demo:/tmp/in')
+        with patch.object(vmkit.Guest, 'run', return_value=Mock(returncode=1)) as run:
+            rc, report = self.json_run('--upload-mode', 'disk', *args)
+            self.assertEqual((rc, report['phase'], report['returncode']), (125, 'upload', None))
+            run.assert_called_once()
+        self.assertFalse(list(self.root.rglob('uploads.raw')))
+        self.popen.reset_mock()
+        with path.open('wb') as f:
+            f.truncate(8 * 1024 * 1024)
+        self.assertEqual(self.json_run(*(args * 9))[0], 125)
+        with path.open('ab') as f:
+            f.write(b'x')
+        self.assertEqual(self.json_run(*args)[0], 125)
+        self.popen.assert_not_called()
+
+    def test_serial_override_and_custom_kernel(self):
+        path = self.root / 'input'
+        path.write_bytes(b'x' * 65536)
+        with patch.object(vmkit.Guest, 'put') as put:
+            for mode in [('--upload-mode', 'serial'), ('--kernel', str(path), '--append', 'console=ttyS0')]:
+                self.assertEqual(self.json_run(*mode, '--cp', str(path), 'demo:/tmp/input')[0], 0)
+                self.assertEqual(self.popen.call_args.args[0].count('-drive'), 1)
+            self.assertEqual(put.call_count, 2)
+
     def test_copy(self):
+        app, inp = str(self.root / 'app'), str(self.root / 'in')
+        Path(app).touch()
+        Path(inp).touch()
         with patch.object(vmkit.Guest, "put") as put, patch.object(sys, "argv", [
-                "vmkit.py", "run", "demo", "--copy", "app:/tmp/app", "--copy", "in:/tmp/in",
+                "vmkit.py", "run", "demo", "--copy", app + ":/tmp/app", "--copy", inp + ":/tmp/in",
                 "--", "/tmp/app", "/tmp/in"]):
             self.assertEqual(vmkit._cli(), 0)
-            self.assertEqual([c.args for c in put.call_args_list], [("app", "/tmp/app"), ("in", "/tmp/in")])
+            self.assertEqual([c.args for c in put.call_args_list], [(app, "/tmp/app"), (inp, "/tmp/in")])
             self.send.reset_mock()
             put.side_effect = RuntimeError("upload failed")
             self.assertEqual(vmkit._cli(), 125)
             self.send.assert_not_called()
+            Path(app).unlink()
+            Path(inp).unlink()
             self.assertLogsOnly()
 
     def test_collect_cli(self):
