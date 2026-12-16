@@ -12,7 +12,7 @@
 用法见同目录 README.md。
 """
 from __future__ import annotations
-import fcntl, json, stat, uuid
+import base64, fcntl, json, math, stat, uuid
 from contextlib import contextmanager
 import os, re, select, socket, subprocess, time, signal, shutil, shlex, tempfile, urllib.parse, sys, hashlib
 from datetime import datetime, timezone
@@ -477,10 +477,12 @@ def _netdev_id(netdev_spec: str) -> str:
 
 
 # ===================== 串口 shell 辅助 =====================
-def login_alpine(con: Console, boot_timeout: float = 120.0):
+def login_alpine(con: Console, boot_timeout: float = 120.0, *, wake: bool = True):
     """从串口登录 root shell 并设唯一提示符 SHELL>。
     兼容:base 镜像(ttyS0 autologin,直接出 :~#)、live ISO(出 login:)。"""
-    con.send("\n")
+    # Fresh boots must not interrupt the SYSLINUX countdown with a newline.
+    if wake:
+        con.send("\n")
     m = con.read_until(rb"(:~# |login: |SHELL> )", timeout=boot_timeout)
     if m.rstrip().endswith(b"login:"):
         con.sendline("root")
@@ -523,6 +525,119 @@ def run_cmd(con: Console, cmd: str, timeout: float = 20.0):
             del con.buf[:]   # 超时:清空残留,避免污染下次 run_cmd 的输出
             raise Timeout(f"cmd timeout: {cmd!r}; tail={tail!r}")
         con._drain(0.5)
+
+
+# ===================== 一次性串口 VM =====================
+class Guest:
+    """由 vm() 提供的临时 guest. 串口将 stdout 和 stderr 合并为文本."""
+
+    def __init__(self, machine, console, log_dir):
+        self.machine = machine
+        self.console = console
+        self.log_dir = log_dir
+        self.failed = False
+
+    def run(self, command, timeout: float = 30, check: bool = False):
+        """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
+        if not math.isfinite(timeout) or timeout <= 0 or not command:
+            raise ValueError("expected a command and a positive finite timeout")
+        script = command if isinstance(command, str) else shlex.join(command)
+        if "\0" in script:
+            raise ValueError("NUL in command")
+        # 避免命令中的控制字符干扰 tty. 尾部哨兵防止命令替换吃掉末尾换行.
+        encoded = base64.b64encode((script + ".").encode()).decode()
+        token = uuid.uuid4().hex
+        line = (f"v=$(printf %s {encoded} | base64 -d) && "
+                f"printf '%s:begin\\n' {token} && sh -c \"${{v%.}}\" </dev/null; "
+                f"printf '%s:end:%d\\n' {token} $?")
+        if len(line) >= 4096:
+            raise ValueError("command exceeds serial line limit")
+        # 起止标记不会出现在回显中. 必须收到完整退出码和换行, 不能只取首位.
+        start = token.encode() + rb":begin\r?\n"
+        end = token.encode() + rb":end:(\d+)\r?\n"
+        con = self.console
+        con._startup_check = lambda: _check_startup(self.machine, "command")
+        try:
+            con.sendline(line)
+            raw = con.read_until(end, timeout=timeout)
+            begin = re.search(start, raw)
+            finish = re.search(end, raw)
+            if not begin:
+                raise RuntimeError("serial command framing failed; guest requires base64 -d")
+            text = raw[begin.end():finish.start()].replace(b"\r\n", b"\n").decode("utf-8", "replace")
+            result = subprocess.CompletedProcess(command, int(finish.group(1)), text)
+            self.failed |= result.returncode != 0
+            if check:
+                result.check_returncode()
+            return result
+        except BaseException:
+            self.failed = True
+            raise
+        finally:
+            con._startup_check = None
+
+
+def _stop_foreground(machine):
+    proc = machine.proc
+    try:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    finally:
+        if machine.logf:
+            machine.logf.close()
+
+
+@contextmanager
+def vm(image: str):
+    """使用只读 base 及临时覆盖盘, 不启用默认网卡. 异常或命令失败时保留日志."""
+    spec = load_image(image)
+    if spec["transport"] != "serial":
+        raise ValueError("run currently requires a serial image; SSH is not supported")
+    directory = tempfile.mkdtemp(prefix="vmkit-run-")
+    disk = os.path.join(directory, "disk.qcow2")
+    sock = os.path.join(directory, "serial.sock")
+    machine = QemuVM(image, serial_sock=sock, disks=[{"path": disk, "format": "qcow2"}],
+                     mem=spec["memory"], smp=spec["cpus"], extra=["-nic", "none"],
+                     log_path=os.path.join(directory, "qemu.log"))
+    phase = "overlay"
+    success = False
+    try:
+        create_overlay(spec["disk"], disk, backing_format=spec["format"])
+        phase = "start"
+        machine.start()
+        phase = "login"
+        con = Console(sock, log_path=os.path.join(directory, "serial.log"))
+        try:
+            _build_login(machine, con)
+            phase = "command"
+            guest = Guest(machine, con, directory)
+            yield guest
+            success = not guest.failed
+        finally:
+            con.close()
+    except BaseException:
+        success = False
+        raise
+    finally:
+        try:
+            _stop_foreground(machine)
+            if success:
+                shutil.rmtree(directory)
+            else:
+                for path in (disk, sock):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+        except Exception as exc:
+            raise RuntimeError(f"cleanup: {exc}; inspect {directory}") from exc
+        if not success:
+            print(f"vmkit: {phase} failed; logs: {directory}", file=sys.stderr)
 
 
 # ===================== SSH 编排 =====================
@@ -659,7 +774,7 @@ def _build_login(vm, con):
     try:
         con.connect(30)
         phase = "guest login"
-        login_alpine(con, 150)
+        login_alpine(con, 150, wake=False)
     except (Timeout, OSError) as error:
         _check_startup(vm, phase)
         if phase == "serial connect" and isinstance(error, (FileNotFoundError, ConnectionRefusedError)):
@@ -1314,6 +1429,20 @@ def _exec_serial(sock: str, cmd: str) -> tuple[str, int]:
         con.close()
 
 
+def _run_cli(image, argv, timeout):
+    try:
+        with vm(image) as guest:
+            result = guest.run(argv, timeout=timeout)
+            sys.stdout.write(result.stdout)
+            return result.returncode
+    except Timeout as error:
+        print(f"run {image}: timeout: {error}", file=sys.stderr)
+        return 124
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"run {image}: infrastructure: {error}", file=sys.stderr)
+        return 125
+
+
 def _cli() -> int:
     import argparse, json
     argv = sys.argv[1:]
@@ -1330,6 +1459,10 @@ def _cli() -> int:
 
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--timeout N] -- COMMAND [ARG ...]")
+    rp.add_argument("image")
+    rp.add_argument("--timeout", type=float, default=30, help="命令超时秒数, 默认 30")
 
     dp = sub.add_parser("doctor", help="检查运行依赖和可选的本地镜像")
     dp.add_argument("--image", metavar="NAME", help="检查 images/NAME/image.json 及对应传输工具")
@@ -1403,6 +1536,15 @@ def _cli() -> int:
         pp.add_argument("--insecure", action="store_true",
                         help="关闭 host key 校验(仅限可信/一次性环境)")
         pp.add_argument("--timeout", type=float, default=120.0)
+
+    if argv[:1] == ["run"]:
+        split = argv.index("--") if "--" in argv else len(argv)
+        ns = ap.parse_args(argv[:split])
+        if split + 1 >= len(argv):
+            rp.error("expected -- COMMAND [ARG ...]")
+        if not math.isfinite(ns.timeout) or ns.timeout <= 0:
+            rp.error("--timeout must be positive and finite")
+        return _run_cli(ns.image, argv[split + 1:], ns.timeout)
 
     ns = ap.parse_args(argv)
 

@@ -10,6 +10,28 @@ vmkit 是单文件库,三种方式任选:
 - 把本目录加入 `PYTHONPATH`(或 `sys.path.insert`),再 `import vmkit`;
 - 或作为 **git submodule** 引入(见各项目自身说明)。
 
+## 一次性串口测试
+
+准备好下节的 `alpine` 镜像，要求支持 Alpine 串口登录、`sh` 和 `base64 -d`。`run` 暂不支持 SSH 镜像。默认没有网卡，每次创建独立的临时 qcow2 覆盖盘，不直接写入 base。
+
+```bash
+python3 vmkit.py run alpine -- uname -a
+python3 vmkit.py run alpine --timeout 60 -- sh -c 'uname -r && test -e /dev/net/tun'
+```
+
+`--` 后按参数原样传递，管道等 shell 语法请显式使用 `sh -c`。`--timeout` 只限制命令执行，默认 30 秒。stdout 只输出命令的串口文本（合并 guest stdout 和 stderr）。退出码跟随 guest，vmkit 超时返回 124、运行环境错误返回 125，guest 也可能返回相同的值。失败时 stderr 提示阶段和保留的日志目录。成功后删除临时目录，无法确认 QEMU 退出时保留覆盖盘。串口日志可能含命令和输出，请按敏感数据处理。
+
+```python
+import vmkit
+
+with vmkit.vm("alpine") as guest:
+    result = guest.run(["uname", "-r"], check=True)
+    print(result.stdout, end="")
+    guest.run("test -e /dev/net/tun", timeout=10, check=True)
+```
+
+`guest.run` 返回 `subprocess.CompletedProcess`，字符串按 shell 脚本执行，列表按 argv 执行。每条命令在独立的 shell 中运行，不继承上条命令的 `cd` 或 `export`。只支持短命令和文本输出，编码后的串口命令行须小于 4096 字节。命令超时后应退出上下文。
+
 ## 本地镜像与运行自检
 
 ```bash
