@@ -12,6 +12,8 @@
 用法见同目录 README.md。
 """
 from __future__ import annotations
+import fcntl, json, stat, uuid
+from contextlib import contextmanager
 import os, re, select, socket, subprocess, time, signal, shutil, shlex, tempfile, urllib.parse, sys, hashlib
 from datetime import datetime, timezone
 
@@ -326,8 +328,8 @@ class QemuVM:
         except (OSError, ValueError):
             return None
 
-    def start(self):
-        if self.serial_sock:
+    def start(self, *, clean_serial: bool = True):
+        if self.serial_sock and clean_serial:
             try: os.unlink(self.serial_sock)
             except FileNotFoundError: pass
         if self.pidfile:
@@ -864,66 +866,206 @@ register_builder("fedora-cloud", build_fedora_cloud)
 
 
 # ===================== VM 组生命周期 =====================
+def _stop_group_pid(pid, token, name):
+    # 先固定进程身份,再验证本次启动的 UUID. 不向裸 PID 或进程组发信号.
+    if type(pid) is not int or pid <= 1:
+        raise ValueError(f"invalid PID: {pid!r}")
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if select.select([fd], [], [], 0)[0]:
+            return
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = os.fsdecode(f.read()).split("\0")
+        except FileNotFoundError:
+            args = []
+        if select.select([fd], [], [], 0)[0]:
+            return
+        pairs = list(zip(args, args[1:]))
+        if (not args or os.path.basename(args[0]) != "qemu-system-x86_64"
+                or ("-uuid", token) not in pairs or ("-name", name) not in pairs):
+            raise RuntimeError(f"cannot verify ownership of PID {pid}")
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            signal.pidfd_send_signal(fd, sig)
+            if select.select([fd], [], [], 5)[0]:
+                return
+        raise Timeout(f"PID {pid} did not exit")
+    except ProcessLookupError:
+        return
+    finally:
+        os.close(fd)
+
+
 class VMGroup:
     """从 base 镜像稀疏克隆起一组 VM,挂虚拟总线,串口编排。"""
 
     def __init__(self, base_raw: str, disks_dir: str, logs_dir: str):
-        self.base_raw = base_raw
-        self.disks_dir = disks_dir
-        self.logs_dir = logs_dir
+        self.base_raw = os.path.abspath(base_raw)
+        self.disks_dir = os.path.abspath(disks_dir)
+        self.logs_dir = os.path.abspath(logs_dir)
         os.makedirs(disks_dir, exist_ok=True)
         os.makedirs(logs_dir, exist_ok=True)
         self.vms: dict[str, QemuVM] = {}
+        self._pidfile = os.path.join(self.logs_dir, "vms.pid")
+        self._state = os.path.join(self.logs_dir, "vms.json")
+        self._members = None
+        self._pid_identity = None
+
+    @contextmanager
+    def _lock(self):
+        fd = os.open(self.logs_dir, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+    def _paths(self, name):
+        if not re.fullmatch(r"[^/\s,\0]+", name) or name in (".", ".."):
+            raise ValueError(f"invalid VM name: {name!r}")
+        return (os.path.join(self.disks_dir, name + ".raw"),
+                os.path.join(self.logs_dir, name + ".sock"))
+
+    @staticmethod
+    def _identity(path, kind):
+        st = os.lstat(path)
+        if stat.S_IFMT(st.st_mode) != kind:
+            raise RuntimeError(f"unexpected file type: {path}")
+        return [st.st_dev, st.st_ino]
+
+    def _save(self):
+        data = {"base": self.base_raw, "disks": self.disks_dir, "logs": self.logs_dir,
+                "pidfile": self._pid_identity, "members": self._members}
+        with tempfile.NamedTemporaryFile(dir=self.logs_dir, mode="w", delete=False) as f:
+            try:
+                json.dump(data, f)
+                f.close()
+                os.replace(f.name, self._state)
+            finally:
+                if os.path.exists(f.name):
+                    os.unlink(f.name)
 
     def launch(self, vms: dict):
-        """vms: {name: {'mem','smp','nics':[(netdev,mac)]}}。"""
-        assert os.path.exists(self.base_raw), f"missing {self.base_raw}; build first"
-        pidfile = os.path.join(self.logs_dir, "vms.pid")
-        for name, cfg in vms.items():
-            disk = os.path.join(self.disks_dir, f"{name}.raw")
-            if os.path.exists(disk):
-                os.unlink(disk)
-            subprocess.run(["cp", "--sparse=always", self.base_raw, disk], check=True)
-            nics = [{"netdev": nd, "mac": mac} for nd, mac in cfg["nics"]]
-            sock = os.path.join(self.logs_dir, f"{name}.sock")
-            vm = QemuVM(name, serial_sock=sock, disks=[disk], nics=nics,
-                        mem=cfg.get("mem", 256), smp=cfg.get("smp", 1),
-                        log_path=os.path.join(self.logs_dir, f"{name}.qemu.log"))
-            vm.start()
-            self.vms[name] = vm
-            print(f"  {name:12s} pid={vm.proc.pid} mem={cfg.get('mem',256)} nics={len(nics)}", flush=True)
-        with open(pidfile, "w") as f:
-            for name, vm in self.vms.items():
-                f.write(f"{name} {vm.proc.pid}\n")
-        print(f">> {len(self.vms)} VMs launched. socks: {self.logs_dir}/<name>.sock", flush=True)
+        """vms: {name: {'mem','smp','nics':[(netdev,mac)]}}."""
+        with self._lock():
+            if not os.path.isfile(self.base_raw):
+                raise FileNotFoundError(self.base_raw)
+            for path in (self._state, self._pidfile):
+                if os.path.lexists(path):
+                    raise FileExistsError(path)
+            self._members = {}
+            self._pid_identity = None
+            self._save()
+            try:
+                with open(self._pidfile, "x") as pids:
+                    self._pid_identity = self._identity(self._pidfile, stat.S_IFREG)
+                    self._save()
+                    for name, cfg in vms.items():
+                        disk, sock = self._paths(name)
+                        log = os.path.join(self.logs_dir, name + ".qemu.log")
+                        if os.path.lexists(sock):
+                            raise FileExistsError(sock)
+                        if os.path.lexists(log):
+                            self._identity(log, stat.S_IFREG)
+                            if os.lstat(log).st_nlink != 1:
+                                raise FileExistsError(log)
+                        nics = [{"netdev": nd, "mac": mac} for nd, mac in cfg["nics"]]
+                        token = str(uuid.uuid4())
+                        vm = QemuVM(name, serial_sock=sock, disks=[disk], nics=nics,
+                                    mem=cfg.get("mem", 256), smp=cfg.get("smp", 1),
+                                    log_path=log, extra=["-uuid", token])
+                        with open(disk, "xb"):
+                            rec = self._members[name] = {"disk": self._identity(disk, stat.S_IFREG),
+                                                         "uuid": token, "pid": None, "sock": None}
+                        self._save()
+                        subprocess.run(["cp", "--sparse=always", self.base_raw, disk], check=True)
+                        self.vms[name] = vm
+                        vm.start(clean_serial=False)
+                        rec["pid"] = vm.proc.pid
+                        self._save()
+                        print(name, vm.proc.pid, file=pids, flush=True)
+                        deadline = time.monotonic() + 5
+                        while not os.path.lexists(sock):
+                            if vm.proc.poll() is not None or time.monotonic() >= deadline:
+                                raise RuntimeError(f"{name}: no serial socket; see {log}")
+                            time.sleep(0.05)
+                        rec["sock"] = self._identity(sock, stat.S_IFSOCK)
+                        self._save()
+                        if vm.proc.poll() is not None:
+                            raise RuntimeError(f"{name}: QEMU exited; see {log}")
+                        print(f"  {name:12s} pid={vm.proc.pid} mem={vm.mem} nics={len(nics)}", flush=True)
+                print(f">> {len(self.vms)} VMs launched. socks: {self.logs_dir}/<name>.sock", flush=True)
+            except BaseException as error:
+                try:
+                    self._cleanup()
+                except Exception as rollback:
+                    raise RuntimeError(f"launch failed: {error}; rollback failed: {rollback}") from error
+                raise
+
+    def _cleanup(self):
+        errors = []
+        for name, rec in reversed(list(self._members.items())):
+            vm = self.vms.get(name)
+            try:
+                disk, sock = self._paths(name)
+                if vm and vm.proc:
+                    rec["pid"] = vm.proc.pid
+                    if vm.proc.poll() is None:
+                        vm.proc.terminate()
+                        try:
+                            vm.proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            vm.proc.kill()
+                            vm.proc.wait(timeout=5)
+                elif rec["pid"] is not None:
+                    _stop_group_pid(rec["pid"], rec["uuid"], name)
+                rec["pid"] = None
+                for path, key, kind in ((sock, "sock", stat.S_IFSOCK), (disk, "disk", stat.S_IFREG)):
+                    try:
+                        if self._identity(path, kind) != rec[key]:
+                            raise RuntimeError(f"ownership changed: {path}")
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+                del self._members[name]
+                self.vms.pop(name, None)
+            except Exception as error:
+                errors.append(f"{name}: {error}")
+            finally:
+                if vm and vm.logf:
+                    vm.logf.close()
+        self._save()
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        try:
+            if self._identity(self._pidfile, stat.S_IFREG) != self._pid_identity:
+                raise RuntimeError(f"ownership changed: {self._pidfile}")
+            os.unlink(self._pidfile)
+        except FileNotFoundError:
+            pass
+        os.unlink(self._state)
 
     def stop(self):
-        killed = []
-        for name, vm in self.vms.items():
-            vm.kill(); killed.append(name)
-        # 兜底:按 pidfile + 名字杀残留
-        pidfile = os.path.join(self.logs_dir, "vms.pid")
-        if os.path.exists(pidfile):
-            for line in open(pidfile):
-                parts = line.split()
-                if len(parts) >= 2:
-                    try: os.kill(int(parts[1]), signal.SIGTERM)
-                    except ProcessLookupError: pass
-        time.sleep(2)
-        # 兜底:按本组实际起过的 VM 名 pkill 残留(通用,不写死用例名)
-        names = list(self.vms)
-        if names:
-            # 名字后加边界(空格/逗号/行尾),避免 vm1 误杀 vm10 等前缀碰撞
-            pat = r"qemu-system-x86_64.*-name (" + "|".join(re.escape(n) for n in names) + r")( |,|$)"
-            subprocess.run(["pkill", "-9", "-f", pat], stderr=subprocess.DEVNULL)
-        for name in names:
-            for p in (os.path.join(self.disks_dir, f"{name}.raw"),
-                      os.path.join(self.logs_dir, f"{name}.sock")):
-                try: os.unlink(p)
-                except FileNotFoundError: pass
-        try: os.unlink(pidfile)
-        except FileNotFoundError: pass
-        print(f">> stopped {killed}; disks/socks cleaned", flush=True)
+        with self._lock():
+            if not os.path.lexists(self._state):
+                if self._members or os.path.lexists(self._pidfile):
+                    raise RuntimeError(f"missing group ownership metadata: {self._state}")
+                return
+            self._identity(self._state, stat.S_IFREG)
+            with open(self._state) as f:
+                data = json.load(f)
+            if (data["base"] != self.base_raw or data["disks"] != self.disks_dir
+                    or data["logs"] != self.logs_dir
+                    or self._members is not None and self._members != data["members"]):
+                raise RuntimeError(f"group ownership mismatch: {self._state}")
+            self._pid_identity = data["pidfile"]
+            self._members = data["members"]
+            names = list(self._members)
+            self._cleanup()
+            print(f">> stopped {names}; disks/socks cleaned", flush=True)
 
 
 # ===================== CLI =====================

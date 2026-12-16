@@ -1,0 +1,153 @@
+"""VMGroup tests: no QEMU, system process reads, real signals or networking."""
+import io
+import json
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, mock_open, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import vmkit
+
+
+class GroupTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=".")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).absolute()
+        self.base = self.root / "base.raw"
+        self.base.touch()
+        self.logs = self.root / "logs"
+        self.disks = self.root / "disks"
+        self.pidfile = self.logs / "vms.pid"
+        self.state = self.logs / "vms.json"
+        self.g = self.group()
+        self.spec = {"a": {"nics": []}}
+        self.proc = Mock(pid=1234)
+        self.proc.poll.return_value = None
+        self.mock("sys.stdout", new=io.StringIO())
+        self.mock("vmkit.subprocess.run")
+        self.mock("vmkit.subprocess.Popen", side_effect=self.spawn)
+        self.remote = self.mock("vmkit._stop_group_pid")
+        # Placeholder files stand in for QEMU sockets.
+        identity = vmkit.VMGroup._identity
+        self.mock("vmkit.VMGroup._identity", side_effect=lambda p, kind:
+                  identity(p, stat.S_IFREG if kind == stat.S_IFSOCK else kind))
+
+    def mock(self, target, **kwargs):
+        context = patch(target, **kwargs)
+        self.addCleanup(context.stop)
+        return context.start()
+
+    def group(self):
+        return vmkit.VMGroup(self.base, self.disks, self.logs)
+
+    def spawn(self, args, **kwargs):
+        if args[args.index("-name") + 1] == "b":
+            raise OSError("start failed")
+        (self.logs / "a.sock").touch()
+        return self.proc
+
+    def assert_clean(self):
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.pidfile.exists())
+        self.assertFalse(list(self.disks.glob("*.raw")))
+        self.assertFalse(list(self.logs.glob("*.sock")))
+        self.assertTrue(self.base.exists())
+
+    def test_partial_launch(self):
+        with self.assertRaisesRegex(OSError, "start failed"):
+            self.g.launch({**self.spec, "b": {"nics": []}})
+        self.proc.terminate.assert_called_once()
+        self.proc.wait.assert_called_once()
+        self.remote.assert_not_called()
+        self.assert_clean()
+        self.g.stop()
+
+    def test_cli_stop(self):
+        self.g.launch(self.spec)
+        self.g.vms["a"].logf.close()
+        self.assertEqual(self.pidfile.read_text(), "a 1234\n")
+        token = json.loads(self.state.read_text())["members"]["a"]["uuid"]
+        spec = self.root / "group.json"
+        spec.write_text(json.dumps(dict(base_raw=str(self.base), disks_dir=str(self.disks),
+                                        logs_dir=str(self.logs), vms=self.spec)))
+        with patch.object(sys, "argv", ["vmkit.py", "stop", str(spec)]):
+            self.assertEqual(vmkit._cli(), 0)
+            self.assertEqual(vmkit._cli(), 0)
+        self.remote.assert_called_once_with(1234, token, "a")
+        self.assert_clean()
+
+    def test_retry_after_failed_rollback(self):
+        self.proc.terminate.side_effect = PermissionError("denied")
+        with self.assertRaisesRegex(RuntimeError, "start failed.*denied"):
+            self.g.launch({**self.spec, "b": {"nics": []}})
+        self.assertTrue(self.pidfile.exists())
+        self.assertTrue((self.disks / "a.raw").exists())
+        self.remote.side_effect = PermissionError("denied")
+        with self.assertRaisesRegex(RuntimeError, "denied"):
+            self.group().stop()
+        self.remote.side_effect = None
+        self.group().stop()
+        self.assert_clean()
+
+    def test_existing_files_and_unsafe_names(self):
+        for path in (self.disks / "a.raw", self.logs / "a.sock", self.pidfile, self.state):
+            with self.subTest(path=path):
+                path.write_text("existing")
+                with self.assertRaises(FileExistsError):
+                    self.g.launch(self.spec)
+                self.assertEqual(path.read_text(), "existing")
+                path.unlink()
+        with self.assertRaises(ValueError):
+            self.g.launch({"../base": {"nics": []}})
+        self.assert_clean()
+
+    def test_foreign_disk_and_group(self):
+        self.g.launch(self.spec)
+        self.g.vms["a"].logf.close()
+        with self.assertRaisesRegex(RuntimeError, "ownership"):
+            vmkit.VMGroup(self.base, self.root / "other", self.logs).stop()
+        self.remote.assert_not_called()
+        disk = self.disks / "a.raw"
+        disk.rename(self.disks / "old")
+        disk.write_text("foreign")
+        with self.assertRaisesRegex(RuntimeError, "ownership"):
+            self.group().stop()
+        self.assertEqual(disk.read_text(), "foreign")
+        disk.unlink()
+        self.group().stop()
+        self.remote.assert_called_once()
+        self.assert_clean()
+
+    def test_pidfile_alone(self):
+        self.pidfile.write_text("a 1234\n")
+        with self.assertRaisesRegex(RuntimeError, "ownership"):
+            self.group().stop()
+        self.remote.assert_not_called()
+        self.assertTrue(self.pidfile.exists())
+
+
+class OwnershipTests(unittest.TestCase):
+    @patch("vmkit.os.close")
+    @patch("vmkit.os.pidfd_open", return_value=42)
+    @patch("vmkit.signal.pidfd_send_signal")
+    @patch("vmkit.select.select")
+    def test_same_name_foreign_uuid(self, poll, send, pidfd, close):
+        poll.return_value = ([], [], [])
+        args = b"qemu-system-x86_64\0-name\0a\0-uuid\0other\0"
+        with patch("builtins.open", mock_open(read_data=args)):
+            with self.assertRaisesRegex(RuntimeError, "ownership"):
+                vmkit._stop_group_pid(1234, "ours", "a")
+        send.assert_not_called()
+        close.assert_called_once_with(42)
+        poll.side_effect = [([], [], []), ([], [], []), ([42], [], [])]
+        with patch("builtins.open", mock_open(read_data=args)):
+            vmkit._stop_group_pid(1234, "other", "a")
+        send.assert_called_once_with(42, vmkit.signal.SIGTERM)
+
+
+if __name__ == "__main__":
+    unittest.main()

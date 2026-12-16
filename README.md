@@ -108,6 +108,23 @@ python3 vmkit.py exec --check logs/vm1.sock 'test -e /dev/net/tun'
 python3 vmkit.py exec --ssh --check --port 2222 --user tester 127.0.0.1 'uname -r'
 ```
 
+### VMGroup 运行目录与清理
+
+`launch` 和 `stop` 使用同一份 `group.json`，从同一工作目录执行。例如：
+
+```json
+{
+  "base_raw": "disks/base.raw",
+  "disks_dir": "runs/test1/disks",
+  "logs_dir": "runs/test1/logs",
+  "vms": {"vm1": {"nics": []}}
+}
+```
+
+每组使用独立、可信且仅本用户可写的运行目录。已有同名磁盘、串口或组状态时拒绝启动，不自动覆盖。`launch` 等待每台 VM 建立串口，不代表系统已登录。部分启动失败时回滚已创建的资源。`stop` 可重复执行，保留 QEMU 日志。
+
+`logs_dir/vms.pid` 仍为每行 `name pid`，另有 `vms.json` 记录进程 UUID 和文件身份。跨进程清理需要 Linux pidfd 支持和可读的 `/proc/<pid>/cmdline`。身份不符、无法停止或无法清理时会报错并保留状态，排查后用原配置重试 `stop`。请勿编辑或移动运行目录。旧版运行组只有 `vms.pid`，请在升级前用原版本停止并核查残留文件，不能只凭 PID 判定进程归属。
+
 ## 默认值(可覆盖)
 - **ISO**:`$VMKIT_ISO`(.env 或 export)或 `build_base(iso=...)`,**必填**(无默认机器路径)。
 - apk 源:`$VMKIT_APK_REPOS` 覆盖;缺省 USTC v3.24 main+community。换版本改 URL 版本号,常用镜像见 `.example.env`。
