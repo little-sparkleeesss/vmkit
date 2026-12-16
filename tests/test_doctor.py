@@ -66,6 +66,50 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("FAIL  kvm", output)
         self.access.assert_called_once_with("/dev/kvm", os.R_OK | os.W_OK)
 
+    def test_deep_opt_in(self):
+        with patch("vmkit._probe_kvm") as probe:
+            self.assertEqual(self.cli()[0], 0)
+            self.access.return_value = False
+            self.assertEqual(self.cli("--deep")[0], 1)
+            probe.assert_not_called()
+
+    def test_deep_qmp(self):
+        with patch("vmkit.tempfile.tempdir", str(Path.cwd())), \
+                patch("vmkit.subprocess.run") as img, patch("vmkit.subprocess.Popen") as popen, \
+                patch("vmkit.socket.socket") as serial:
+            proc = popen.return_value.__enter__.return_value
+            proc.returncode = 0
+            for enabled in (True, False):
+                proc.poll.side_effect = [None, 0]
+                output = b'{"QMP":{}}\n{"event":"RESUME"}\n' + json.dumps(
+                    {"return": {"enabled": enabled}, "id": "kvm"}).encode()
+                proc.communicate.return_value = (output, b"")
+                rc, text = self.cli("--deep", "--json")
+                self.assertEqual(rc, 0 if enabled else 1)
+                self.assertEqual(json.loads(text)["checks"][-1]["ok"], enabled)
+                self.assertIn(b"query-kvm", proc.communicate.call_args.args[0])
+                self.assertIn("qcow2", img.call_args.args[0])
+                cmd = popen.call_args.args[0]
+                self.assertIn("-S", cmd)
+                self.assertEqual(cmd[cmd.index("-nic") + 1], "none")
+                self.assertEqual(cmd[cmd.index("-qmp") + 1], "stdio")
+                sock = serial.return_value.__enter__.return_value.connect.call_args.args[0]
+                self.assertFalse(Path(sock).parent.exists())
+            proc.kill.assert_not_called()
+
+    def test_deep_timeout(self):
+        with patch("vmkit.tempfile.tempdir", str(Path.cwd())), \
+                patch("vmkit.subprocess.run"), patch("vmkit.subprocess.Popen") as popen, \
+                patch("vmkit.socket.socket"), patch("vmkit.time.monotonic", side_effect=[0, 11]):
+            proc = popen.return_value.__enter__.return_value
+            proc.poll.return_value = None
+            rc, text = self.cli("--deep", "--json")
+            self.assertEqual(rc, 1)
+            self.assertIn("timeout", json.loads(text)["checks"][-1]["detail"])
+            proc.kill.assert_called_once()
+            proc.wait.assert_called_once()
+            self.assertFalse(list(Path.cwd().glob("vmkit-doctor-*")))
+
     def test_invalid_image(self):
         for key, value in [("memory", 0), ("cpus", True), ("format", "vdi"),
                            ("transport", "unknown"), ("disk", "missing")]:

@@ -108,7 +108,56 @@ def load_image(name: str, images_dir: str = "images") -> dict:
     return image
 
 
-def doctor(image: str | None = None) -> dict:
+def _probe_kvm():
+    """暂停启动一个空盘 VM, 实测覆盖盘、串口和 KVM. 不执行 guest 代码."""
+    with tempfile.TemporaryDirectory(prefix="vmkit-doctor-") as directory:
+        base = os.path.join(directory, "base.raw")
+        disk = os.path.join(directory, "overlay.qcow2")
+        sock = os.path.join(directory, "serial.sock")
+        with open(base, "xb") as f:
+            f.truncate(1024 * 1024)
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", base, disk],
+                       capture_output=True, check=True, timeout=10)
+        machine = QemuVM("vmkit-doctor", serial_sock=sock, mem=128,
+                         disks=[{"path": disk, "format": "qcow2"}],
+                         extra=["-S", "-nic", "none", "-qmp", "stdio"])
+        commands = b'\n'.join([b'{"execute":"qmp_capabilities"}',
+                               b'{"execute":"query-kvm","id":"kvm"}', b'{"execute":"quit"}', b''])
+        with subprocess.Popen(machine._cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                deadline = time.monotonic() + 10
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as serial:
+                    serial.settimeout(1)
+                    while proc.poll() is None:
+                        if time.monotonic() >= deadline:
+                            raise Timeout("QEMU serial socket timeout")
+                        try:
+                            serial.connect(sock)
+                            break
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            time.sleep(0.05)
+                    else:
+                        _, error = proc.communicate(timeout=1)
+                        raise RuntimeError(f"QEMU exited before serial connect: {os.fsdecode(error).strip()}")
+                    output, error = proc.communicate(commands, timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        if proc.returncode:
+            raise RuntimeError(f"QEMU exited (rc={proc.returncode}): {os.fsdecode(error).strip()}")
+        for line in output.splitlines():
+            reply = json.loads(line)
+            if isinstance(reply, dict) and reply.get("id") == "kvm":
+                status = reply.get("return")
+                if isinstance(status, dict) and status.get("enabled") is True:
+                    return
+                raise RuntimeError(f"QMP query-kvm: {reply}")
+        raise RuntimeError("missing QMP query-kvm response")
+
+
+def doctor(image: str | None = None, *, deep: bool = False) -> dict:
     """只检查一次性 VM 运行依赖, 不检查构建工具或连接 guest."""
     checks = []
     tools = ["qemu-system-x86_64", "qemu-img"]
@@ -126,6 +175,16 @@ def doctor(image: str | None = None) -> dict:
         checks.append(dict(name=tool, ok=bool(path), detail=path or "not found in PATH"))
     kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
     checks.append(dict(name="kvm", ok=kvm, detail="/dev/kvm" if kvm else "need read/write access to /dev/kvm"))
+    if deep:
+        if not all(item["ok"] for item in checks if item["name"] in ("qemu-system-x86_64", "qemu-img", "kvm")):
+            checks.append(dict(name="deep", ok=False, detail="skipped: missing QEMU or KVM access"))
+        else:
+            try:
+                _probe_kvm()
+            except (OSError, ValueError, Timeout, RuntimeError, subprocess.SubprocessError) as error:
+                checks.append(dict(name="deep", ok=False, detail=str(error)))
+            else:
+                checks.append(dict(name="deep", ok=True, detail="qcow2 overlay, serial socket, KVM enabled"))
     return {"ok": all(item["ok"] for item in checks), "checks": checks}
 
 
@@ -1466,6 +1525,7 @@ def _cli() -> int:
 
     dp = sub.add_parser("doctor", help="检查运行依赖和可选的本地镜像")
     dp.add_argument("--image", metavar="NAME", help="检查 images/NAME/image.json 及对应传输工具")
+    dp.add_argument("--deep", action="store_true", help="暂停启动临时无网 VM 验证 KVM、覆盖盘和串口")
     dp.add_argument("--json", action="store_true", help="输出 JSON 检查结果")
 
     # qemu start/stop/status(zfs-compat 调用面)
@@ -1549,7 +1609,7 @@ def _cli() -> int:
     ns = ap.parse_args(argv)
 
     if ns.cmd == "doctor":
-        report = doctor(ns.image)
+        report = doctor(ns.image, deep=ns.deep)
         if ns.json:
             print(json.dumps(report))
         else:

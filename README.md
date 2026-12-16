@@ -37,9 +37,12 @@ with vmkit.vm("alpine") as guest:
 ```bash
 python3 vmkit.py doctor
 python3 vmkit.py doctor --image alpine --json
+python3 vmkit.py doctor --deep --json
 ```
 
-不指定镜像时检查 `qemu-system-x86_64`、`qemu-img` 和 `/dev/kvm` 读写权限。指定镜像时还会校验镜像描述和文件可读性，仅 SSH 镜像需要 `ssh`。不需要构建工具或 ISO，不启动 VM，不验证磁盘内容或 guest 登录。全部通过退出 `0`，检查失败退出 `1`。`--json` 输出一个包含 `ok` 和 `checks` 的对象，每项有 `name`、`ok`、`detail`。
+默认仅做静态检查。不指定镜像时检查 `qemu-system-x86_64`、`qemu-img` 和 `/dev/kvm` 读写权限。指定镜像时还会校验镜像描述和文件可读性，仅 SSH 镜像需要 `ssh`。全部通过退出 `0`，检查失败退出 `1`。`--json` 输出一个包含 `ok` 和 `checks` 的对象，每项有 `name`、`ok`、`detail`。
+
+`--deep` 额外在临时目录创建空白 raw 盘和 qcow2 覆盖盘，暂停启动无网卡的 QEMU，连接串口 Unix socket，并通过标准输入输出上的 QMP `query-kvm` 确认 KVM 加速已启用。无需 guest 镜像、ISO 或构建工具，不监听网络端口，不执行 guest 代码。可与 `--image` 合用，但探测始终使用临时空盘，不验证指定镜像的启动和登录。
 
 把已有镜像的描述放在当前工作目录的 `images/<name>/image.json`。例如 `images/alpine/image.json`：
 
