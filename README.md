@@ -56,6 +56,23 @@ with vmkit.vm("alpine") as guest:
 
 `guest.run` 返回 `subprocess.CompletedProcess`，字符串按 shell 脚本执行，列表按 argv 执行。每条命令在独立的 shell 中运行，不继承上条命令的 `cd` 或 `export`。只支持短命令和文本输出，编码后的串口命令行须小于 4096 字节。命令超时后应退出上下文。
 
+### 只读共享目录
+
+```bash
+python3 vmkit.py run alpine -v ./inputs:/mnt/inputs:ro -- ls /mnt/inputs
+```
+
+```python
+with vmkit.vm("alpine", mounts=[("./inputs", "/mnt/inputs")]) as guest:
+    guest.run(["ls", "/mnt/inputs"], check=True)
+```
+
+仅一次性串口 VM 支持 VirtioFS。`-v` 可重复，必须显式指定 `:ro`；Python 的挂载一律只读。不允许 root、共享宿主机根目录、通过符号链接指定源目录或把 VM 临时目录包含在共享范围内。guest 目标必须是互不重叠的绝对非根路径，已有目录须为空。**只读不等于保密**：guest 能看到共享目录下可读的内容和运行期间的变化。只共享为测试单独准备的输入目录，不要共享含密钥、配置或私有数据的工作区。
+
+为了让 guest 重新打开文件时看到宿主机替换后的内容，使用 `--cache never`。共享不是快照，正在读取的文件仍可能改变。可运行 `VMKIT_TEST_IMAGE=alpine VMKIT_TEST_VIRTIOFS=1 python3 tests/test_kvm.py KVMTests.test_virtiofs -v` 验证当前环境。
+
+需要支持 `--readonly`、`--cache never`、namespace 沙箱和 UID/GID 映射的 `virtiofsd`（优先查找 `PATH`，其次 `/usr/libexec/virtiofsd`），宿主机须允许非特权用户命名空间，QEMU 须支持共享 memfd 和 vhost-user-fs，guest 内核须支持 VirtioFS。每个目录使用独立的沙箱进程，启动失败时不关闭沙箱、不改用可写共享，日志保留在运行目录下的 `fsN.log`。未指定挂载时不需要这些依赖。
+
 ## 临时多机实验室
 
 ```python

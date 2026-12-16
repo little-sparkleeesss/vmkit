@@ -176,6 +176,35 @@ class KVMTests(unittest.TestCase):
             ping(client, '192.0.2.5', 1)
             ping(other, '192.0.2.2', 1)
 
+    @unittest.skipUnless(os.environ.get('VMKIT_TEST_VIRTIOFS') == '1', 'opt in to rootless VirtioFS')
+    def test_virtiofs(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            import vmkit
+        finally:
+            sys.path.pop(0)
+        inputs, tools = self.root / 'inputs', self.root / 'tools'
+        inputs.mkdir()
+        tools.mkdir()
+        src = inputs / 'data'
+        src.write_text('old')
+        src.chmod(0o600)
+        app = tools / 'app'
+        app.write_text('#!/bin/sh\ncat /mnt/in/data\n')
+        app.chmod(0o700)
+        with vmkit.vm('alpine', mounts=[(inputs, '/mnt/in'), (tools, '/mnt/bin')]) as guest:
+            helpers = [h.proc for h, _, _ in guest.machine._shares]
+            self.assertEqual(guest.run('/mnt/bin/app', check=True).stdout, 'old')
+            guest.run('set -e; cp /mnt/in/data /tmp/copy; echo local >/tmp/copy; '
+                      'if touch /mnt/in/new || echo bad >/mnt/in/data; then exit 1; fi', check=True)
+            self.assertFalse((inputs / 'new').exists())
+            self.assertEqual(src.read_text(), 'old')
+            updated = inputs / 'updated'
+            updated.write_text('new')
+            updated.replace(src)
+            self.assertEqual(guest.run('/mnt/bin/app', check=True).stdout, 'new')
+        self.assertTrue(all(proc.poll() is not None for proc in helpers))
+
     def test_disk_upload(self):
         src = self.root / 'binary'
         src.write_bytes(os.urandom(65537))

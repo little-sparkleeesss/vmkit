@@ -136,6 +136,77 @@ class RunTests(unittest.TestCase):
         rc, report = self.json_run()
         self.assertEqual((rc, report["phase"], report["cleanup"]), (125, "image", "not_needed"))
 
+    def setup_shares(self):
+        self.mock('vmkit.os.geteuid', return_value=1000)
+        self.mock('vmkit.os.getuid', return_value=1000)
+        self.mock('vmkit.os.getgid', return_value=1001)
+        self.which = self.mock('vmkit.shutil.which', return_value='virtiofsd')
+        self.helpers = []
+        def spawn(cmd, **kwargs):
+            if '--socket-path' not in cmd:
+                return self.proc
+            Path(cmd[cmd.index('--socket-path') + 1]).touch()
+            helper = Mock()
+            helper.poll.return_value = None
+            self.helpers.append(helper)
+            return helper
+        self.popen.side_effect = spawn
+        self.src = self.root / 'inputs'
+        self.src.mkdir()
+
+    def test_readonly_mounts(self):
+        self.setup_shares()
+        self.which.side_effect = [None, '/usr/libexec/virtiofsd']
+        with patch.object(vmkit.Guest, 'run', return_value=Mock(returncode=0, stdout='ok')) as run:
+            rc, report = self.json_run('-v', f'{self.src}:/mnt:ro', '-v', f'{self.src}:/data:ro')
+            self.assertEqual(rc, 0, report)
+            for i, helper in enumerate(self.helpers):
+                cmd = self.popen.call_args_list[i].args[0]
+                self.assertEqual(cmd[0], '/usr/libexec/virtiofsd')
+                self.assertIn('--readonly', cmd)
+                self.assertEqual(cmd[cmd.index('--sandbox') + 1], 'namespace')
+                self.assertIn(':0:1000:1:', cmd)
+                self.assertIn(':0:1001:1:', cmd)
+                self.assertIn(f'mount -t virtiofs -o ro fs{i}', run.call_args_list[i].args[0])
+                helper.wait.assert_called_once()
+            self.assertEqual(len(self.helpers), 2)
+            cmd = self.popen.call_args.args[0]
+            self.assertIn('memory-backend-memfd,id=mem,size=512M,share=on', cmd)
+            self.assertEqual(cmd.count('-chardev'), 2)
+            self.assertEqual(list(self.root.iterdir()), [self.src])
+
+    def test_mount_preflight(self):
+        self.setup_shares()
+        link = self.root / 'link'
+        link.symlink_to(self.src)
+        for spec in (f'{self.src}:/mnt', f'{self.src}:/mnt:rw'):
+            with self.assertRaises(SystemExit) as exc:
+                self.json_run('-v', spec)
+            self.assertEqual(exc.exception.code, 2)
+        for spec in (f'{link}:/mnt:ro', f'{self.src}:/:ro', f'{self.src}:relative:ro'):
+            self.assertEqual(self.json_run('-v', spec)[0], 125)
+        with patch('vmkit.os.geteuid', return_value=0):
+            self.assertEqual(self.json_run('-v', f'{self.src}:/mnt:ro')[0], 125)
+        self.which.return_value = None
+        rc, report = self.json_run('-v', f'{self.src}:/mnt:ro')
+        self.assertEqual((rc, report['phase']), (125, 'mount'))
+        self.assertIn('virtiofsd', report['error']['message'])
+        self.popen.assert_not_called()
+
+    def test_mount_failure_and_cancellation(self):
+        self.setup_shares()
+        with patch.object(vmkit.Guest, 'run', return_value=Mock(returncode=1)) as run:
+            rc, report = self.json_run('-v', f'{self.src}:/mnt:ro')
+            self.assertEqual((rc, report['phase']), (125, 'mount'))
+            self.assertIn('fs0', report['logs'])
+            self.assertIn('ls -A', run.call_args.args[0])
+            run.assert_called_once()
+        with patch.object(vmkit.Guest, 'run', side_effect=vmkit._RunCancelled(15)):
+            self.assertEqual(self.json_run('-v', f'{self.src}:/mnt:ro')[0], 143)
+        self.assertFalse(list(self.root.rglob('*.sock')))
+        for helper in self.helpers:
+            helper.wait.assert_called_once()
+
     def test_disk_upload(self):
         src, empty = self.root / 'app', self.root / 'empty'
         data = bytes(range(256)) * 256 + b'!'

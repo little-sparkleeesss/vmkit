@@ -909,8 +909,90 @@ def _kernel_args(kernel, initrd, append):
     return args + ['-append', append]
 
 
+def _mount_spec(value):
+    import argparse
+    parts = value.split(':')
+    if len(parts) != 3 or not parts[0] or not parts[1] or parts[2] != 'ro':
+        raise argparse.ArgumentTypeError('expected HOST:/guest:ro; writable shares are not supported')
+    return parts[0], parts[1]
+
+
+def _virtiofs_sources(mounts):
+    if os.geteuid() == 0 or os.getuid() == 0:
+        raise PermissionError('VirtioFS requires a non-root user')
+    sources = []
+    for host, target in mounts:
+        host = os.fspath(host)
+        if not host or '..' in host.split('/') or os.path.realpath(host) != os.path.abspath(host):
+            raise ValueError('VirtioFS source must not contain symlinks or ..')
+        host = os.path.abspath(host)
+        if host == '/' or not os.path.isdir(host):
+            raise ValueError('VirtioFS source must be an explicit non-root directory')
+        if (not isinstance(target, str) or not target.startswith('/') or '\0' in target
+                or any(p in ('', '.', '..') for p in target[1:].split('/'))):
+            raise ValueError('VirtioFS target must be an absolute, non-root guest path')
+        if any(os.path.commonpath((target, other)) in (target, other) for _, other in sources):
+            raise ValueError('overlapping VirtioFS guest paths')
+        sources.append((host, target))
+    return sources
+
+
+def _check_share(helper):
+    rc = helper.proc.poll()
+    if rc is not None:
+        raise RuntimeError(f'virtiofsd exited (rc={rc}); check namespace support and flags; see {helper.log_path}')
+
+
+def _start_shares(machine, directory, mounts, stack):
+    sources = _virtiofs_sources(mounts)
+    binary = shutil.which('virtiofsd') or shutil.which('/usr/libexec/virtiofsd')
+    if not binary:
+        raise FileNotFoundError('virtiofsd missing from PATH and /usr/libexec/virtiofsd')
+    machine.extra += ['-object', f'memory-backend-memfd,id=mem,size={machine.mem}M,share=on',
+                      '-numa', 'node,memdev=mem']
+    machine._shares = []
+    for i, (host, target) in enumerate(sources):
+        if machine._run_signals:
+            machine._run_signals.check()
+        if os.path.commonpath((host, directory)) == host:
+            raise ValueError('VirtioFS source includes VM work directory; choose a different TMPDIR')
+        tag = f'fs{i}'
+        sock = os.path.join(directory, tag + '.sock')
+        log = os.path.join(directory, tag + '.log')
+        helper = QemuVM('virtiofsd-' + tag, log_path=log)
+        args = [binary, '--readonly', '--cache', 'never', '--shared-dir', host, '--socket-path', sock,
+                '--sandbox', 'namespace', '--uid-map', f':0:{os.getuid()}:1:',
+                '--gid-map', f':0:{os.getgid()}:1:']
+        with open(log, 'xb') as output:
+            helper.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output,
+                                           stderr=subprocess.STDOUT, start_new_session=True)
+        stack.callback(_stop_foreground, helper)
+        machine._shares.append((helper, tag, target))
+        deadline = time.monotonic() + 10
+        while not os.path.exists(sock):
+            if machine._run_signals:
+                machine._run_signals.check()
+            _check_share(helper)
+            if time.monotonic() >= deadline:
+                raise Timeout(f'virtiofsd socket timeout; see {log}')
+            time.sleep(0.05)
+        _check_share(helper)
+        machine.extra += ['-chardev', f'socket,id={tag},path={sock}',
+                          '-device', f'vhost-user-fs-pci,chardev={tag},tag={tag}']
+
+
+def _mount_shares(guest):
+    for helper, tag, target in guest.machine._shares:
+        script = (f'set -e; dst={shlex.quote(target)}; mkdir -p "$dst"; '
+                  'test "$(readlink -f "$dst")" = "$dst"; '
+                  'entries=$(ls -A "$dst" && printf .); test "$entries" = .; '
+                  f'mount -t virtiofs -o ro {tag} "$dst"')
+        if guest.run(script).returncode:
+            raise RuntimeError(f'VirtioFS mount failed at {target!r}; check guest virtiofs support and empty target; see {helper.log_path}')
+
+
 @contextmanager
-def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _report=None, _signals=None,
+def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, mounts=(), _report=None, _signals=None,
        _node=None, _uploads=None):
     """使用只读 base 及临时覆盖盘, 不启用默认网卡. 异常或命令失败时保留日志."""
     spec = load_image(image)
@@ -929,7 +1011,12 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
     phase = "overlay"
     success = False
     upload_path = os.path.join(directory, 'uploads.raw')
+    shares = ExitStack()
     try:
+        if mounts:
+            phase = 'mount'
+            _start_shares(machine, directory, mounts, shares)
+            phase = 'overlay'
         if _uploads and _uploads.disk:
             phase = 'upload'
             _uploads.pack(upload_path)
@@ -951,6 +1038,9 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
         try:
             _build_login(machine, con)
             guest = Guest(machine, con, directory)
+            if mounts:
+                phase = 'mount'
+                _mount_shares(guest)
             phase = "command"
             yield guest
             success = not guest.failed
@@ -962,7 +1052,8 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
     finally:
         try:
             try:
-                _stop_foreground(machine)
+                with shares:
+                    _stop_foreground(machine)
             finally:
                 if _uploads and _uploads.disk:
                     try:
@@ -972,7 +1063,8 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
             if success:
                 shutil.rmtree(directory)
             else:
-                for path in (disk, sock):
+                share_sockets = [os.path.join(directory, tag + '.sock') for _, tag, _ in getattr(machine, '_shares', ())]
+                for path in (disk, sock, *share_sockets):
                     try:
                         os.unlink(path)
                     except FileNotFoundError:
@@ -989,7 +1081,8 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
                 _report["cleanup"] = "failed" if phase == "cleanup" else "completed"
                 if phase != "command":
                     _report["phase"] = phase
-                _report["logs"] = {name: path for name in ("qemu", "serial")
+                names = ['qemu', 'serial'] + [tag for _, tag, _ in getattr(machine, '_shares', ())]
+                _report["logs"] = {name: path for name in names
                                    if os.path.isfile(path := os.path.join(directory, name + ".log"))}
             elif not success or phase == "cleanup":
                 print(f"vmkit: {phase} failed; logs: {directory}", file=sys.stderr)
@@ -1238,6 +1331,8 @@ def build_base(*, distro: str = "alpine", **kw):
 def _check_startup(vm, phase):
     if vm is None:  # Attached serial sessions have no local Popen handle.
         return
+    for helper, _, _ in vars(vm).get('_shares', ()):
+        _check_share(helper)
     if getattr(vm, '_lab', None):
         vm._lab._check()
     if getattr(vm, '_run_signals', None):
@@ -1970,7 +2065,7 @@ class _RunSignals:
 
 
 def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False, *, kernel=None, initrd=None,
-             append=None, upload_mode='auto'):
+             append=None, upload_mode='auto', mounts=()):
     report = dict(ok=False, phase="image", returncode=None, stdout="", error=None,
                   cleanup="not_needed", logs={}, collected=[])
     try:
@@ -1979,7 +2074,7 @@ def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False, *, ker
         report['phase'] = 'image'
         with _RunSignals() as signals, vm(image, kernel=kernel, initrd=initrd, append=append,
                                          _report=report if as_json else None, _signals=signals,
-                                         _uploads=uploads) as guest:
+                                         _uploads=uploads, mounts=mounts) as guest:
             signals.check()
             report["phase"] = "upload"
             uploads.deliver(guest, signals)
@@ -2530,7 +2625,9 @@ def _cli() -> int:
     cp.add_argument('src')
     cp.add_argument('dst')
 
-    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [--cp SRC DST]... [--kernel FILE [--initrd FILE] --append CMDLINE] [--timeout N] -- COMMAND [ARG ...]")
+    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [-v HOST:/PATH:ro]... [--cp SRC DST]... [--kernel FILE [--initrd FILE] --append CMDLINE] [--timeout N] -- COMMAND [ARG ...]")
+    rp.add_argument('-v', dest='mounts', type=_mount_spec, action='append', default=[], metavar='HOST:/PATH:ro',
+                    help='通过 VirtioFS 只读共享目录, 必须指定 :ro, 可重复')
     rp.add_argument('--upload-mode', choices=('auto', 'serial', 'disk'), default='auto',
                     help='上传方式: auto 默认在无自定义内核且合计至少 64 KiB 时使用只读数据盘')
     rp.add_argument('--kernel', help='从宿主机内核文件直接启动, 需显式指定 --append')
@@ -2634,6 +2731,8 @@ def _cli() -> int:
                 rp.error(f'--cp guest must be {ns.image}:/PATH')
             (ns.collect if download else ns.copy).append(paths)
         boot = {key: getattr(ns, key) for key in ('kernel', 'initrd', 'append') if getattr(ns, key) is not None}
+        if ns.mounts:
+            boot['mounts'] = ns.mounts
         if ns.upload_mode != 'auto':
             boot['upload_mode'] = ns.upload_mode
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json, **boot)
