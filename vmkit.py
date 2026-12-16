@@ -1903,9 +1903,9 @@ class _Instance:
             logs = tempfile.mkdtemp(dir=self.directory, prefix=self.name + '-')
             info = dict(name=self.name, directory=self.directory, image=image, logs=logs,
                         logs_id=VMGroup._identity(logs, stat.S_IFDIR),
-                        uuid=str(uuid.uuid4()), pid=None, socket=None, disk=None, ready=False)
+                        uuid=str(uuid.uuid4()), pid=None, socket=None, disk=None, ready=False, rebootable=True)
             machine = QemuVM(self.name, serial_sock=self.sock, mem=spec['memory'], smp=spec['cpus'],
-                             disks=[{'path': self.disk, 'format': 'qcow2'}],
+                             disks=[{'path': self.disk, 'format': 'qcow2'}], no_reboot=False,
                              extra=['-nic', 'none', '-uuid', info['uuid']],
                              log_path=os.path.join(logs, 'qemu.log'))
             machine._run_signals = signals
@@ -2099,6 +2099,55 @@ class _Instance:
                     sys.stdout.write(decoder.decode(chunk))
                 sys.stdout.write(decoder.decode(b'', final=True))
 
+    def reboot(self, timeout):
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise Timeout('reboot deadline exceeded')
+            return seconds
+
+        def boot_id():
+            result = guest.run(['cat', '/proc/sys/kernel/random/boot_id'], timeout=remaining())
+            if result.returncode:
+                raise RuntimeError('cannot read guest boot_id')
+            return uuid.UUID(result.stdout.strip())
+
+        with _directory_lock(self.directory, flags=os.O_NOFOLLOW):
+            info = self.read()
+            if info.get('rebootable') is not True:
+                raise RuntimeError('requires a reboot-capable instance created by up')
+            if self.status(info)['status'] != 'running':
+                raise RuntimeError('instance not running')
+            con = Console(self.sock)
+            guest = Guest(None, con, self.directory)
+            try:
+                con._startup_check = remaining
+                con.connect(remaining())
+                login_alpine(con, remaining())
+                before = boot_id()
+                if self.read() != info or self.status(info)['status'] != 'running':
+                    raise RuntimeError('instance changed before reboot')
+                remaining()
+                info['ready'] = False
+                _save_state(self.state, info)
+                # 丢弃旧提示符, 等新系统自行启动. 不向 SYSLINUX 发送回车.
+                token = uuid.uuid4().hex
+                con.sendline(f"printf '%s:reboot\\n' {token}; reboot && sleep 60")
+                con._startup_check = remaining
+                con.read_until(token.encode() + rb':reboot\r?\n', remaining())
+                login_alpine(con, remaining(), wake=False)
+                if boot_id() == before:
+                    raise RuntimeError('guest boot_id unchanged')
+                ready = dict(info, ready=True)
+                if self.read() != info or self.status(ready)['status'] != 'running':
+                    raise RuntimeError('instance changed during reboot')
+                remaining()
+                _save_state(self.state, ready)
+            finally:
+                con.close()
+
     def down(self):
         if not os.path.lexists(self.directory):
             return
@@ -2233,6 +2282,10 @@ def _cli() -> int:
     logs.add_argument('--dir', default='logs')
     logs.add_argument('--tail', type=int, metavar='N')
     logs.add_argument('--qemu', action='store_true')
+    reboot = sub.add_parser('reboot', help='原地重启 up 实例并验证 boot_id')
+    reboot.add_argument('name')
+    reboot.add_argument('--dir', default='logs')
+    reboot.add_argument('--timeout', type=float, default=120)
     up = sub.add_parser('up', help='启动独立串口实例并等登录就绪')
     up.add_argument('image')
     up.add_argument('--name', required=True)
@@ -2390,7 +2443,9 @@ def _cli() -> int:
                 print(f'{ns.cmd}: {error}', file=sys.stderr)
             return 125
 
-    if ns.cmd in ('up', 'down'):
+    if ns.cmd in ('up', 'down', 'reboot'):
+        if ns.cmd == 'reboot' and (not math.isfinite(ns.timeout) or ns.timeout <= 0):
+            reboot.error('--timeout must be positive and finite')
         if not _valid_instance(ns.name):
             ap.error('invalid instance name')
         instance = _Instance(ns.name, ns.dir)
@@ -2398,6 +2453,8 @@ def _cli() -> int:
             if ns.cmd == 'up':
                 with _RunSignals() as signals:
                     instance.up(ns.image, signals)
+            elif ns.cmd == 'reboot':
+                instance.reboot(ns.timeout)
             else:
                 instance.down()
             return 0

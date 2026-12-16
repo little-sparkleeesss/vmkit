@@ -91,6 +91,52 @@ class InstanceTests(unittest.TestCase):
             send.assert_not_called()
         self.stop.assert_not_called()
 
+    def test_reboot(self):
+        self.assertEqual(self.cli('up'), 0)
+        self.assertNotIn('-no-reboot', self.spawn.call_args.args[0])
+        self.assertIn('-no-reboot', vmkit.QemuVM('default')._cmd())
+        before = json.loads(self.state.read_text())
+        def check_reboot(*args, **kwargs):
+            self.assertEqual(json.loads(self.state.read_text())['ready'], False)
+            self.assertEqual(json.loads(self.inspect('ps', '--json')[1])[0]['status'], 'starting')
+        with patch('vmkit._verified_pid') as verify, patch('vmkit.Console') as console, \
+                patch('vmkit.login_alpine') as login, patch.object(vmkit.Guest, 'run') as run:
+            verify.return_value.__enter__.return_value = 42
+            run.side_effect = [Mock(returncode=0, stdout=str(vmkit.uuid.uuid4())) for _ in range(2)]
+            console.return_value.sendline.side_effect = check_reboot
+            self.assertEqual(self.inspect('reboot', 'dev', '--timeout', '30')[0], 0)
+            self.assertEqual(run.call_count, 2)
+            self.assertFalse(login.call_args.kwargs['wake'])
+            console.return_value.close.assert_called_once()
+        self.assertEqual(json.loads(self.state.read_text()), before)
+        self.spawn.assert_called_once()
+        self.overlay.assert_called_once()
+        self.stop.assert_not_called()
+
+    def test_reboot_failure_preserves_state(self):
+        for error, expected in [(vmkit.Timeout('boot'), 124), (None, 125)]:
+            self.assertEqual(self.cli('up'), 0)
+            with patch('vmkit._verified_pid') as verify, patch('vmkit.Console') as console, \
+                    patch('vmkit.login_alpine'), patch.object(vmkit.Guest, 'run') as run:
+                verify.return_value.__enter__.return_value = 42
+                run.return_value = Mock(returncode=0, stdout=str(vmkit.uuid.uuid4()))
+                console.return_value.read_until.side_effect = error
+                self.assertEqual(self.inspect('reboot', 'dev')[0], expected)
+                self.assertFalse(json.loads(self.state.read_text())['ready'])
+                self.assertTrue(self.disk.exists())
+                self.assertEqual(self.cli('down'), 0)
+                self.assert_clean()
+
+    def test_reboot_rejects_foreign_or_legacy(self):
+        self.assertEqual(self.cli('up'), 0)
+        with patch('vmkit._verified_pid', side_effect=RuntimeError('foreign PID')), patch('vmkit.Console') as con:
+            self.assertEqual(self.inspect('reboot', 'dev')[0], 125)
+            info = json.loads(self.state.read_text())
+            del info['rebootable']
+            self.state.write_text(json.dumps(info))
+            self.assertEqual(self.inspect('reboot', 'dev')[0], 125)
+            con.assert_not_called()
+
     def test_gc_preview_apply(self):
         self.assertEqual(self.cli('up'), 0)
         logs = Path(json.loads(self.state.read_text())['logs'])

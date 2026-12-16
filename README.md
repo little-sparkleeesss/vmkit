@@ -60,8 +60,11 @@ with vmkit.vm("alpine") as guest:
 python3 vmkit.py up alpine --name dev
 python3 vmkit.py cp ./build/app dev:/tmp/app
 python3 vmkit.py exec dev -- /tmp/app
+python3 vmkit.py reboot dev --timeout 120
 python3 vmkit.py down dev
 ```
+
+`reboot NAME [--dir DIR] [--timeout N]` 仅支持新版 `up` 创建的串口实例。它在原 QEMU 进程内重启 guest，保留原覆盖盘，重新登录并确认 Linux `boot_id` 已变化才报告成功。重启期间不要并发使用该串口。发出重启请求后，实例在验证成功前标记为 `starting`。超时（默认 120 秒）返回 124，无法验证时返回 125，保留实例供 `down` 清理。`run` 和普通 `QemuVM` 的默认重启行为不变。
 
 `up` 用独立 qcow2 覆盖盘启动无网卡的 Alpine 串口实例，等登录就绪后返回。`exec`、`cp` 结束不关机，`down` 停机并清理覆盖盘、串口和实例状态，可重复执行。每次启动的 QEMU 和串口启动日志保留在输出提示的独立目录。启动失败会尝试回滚。
 
