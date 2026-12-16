@@ -13,7 +13,7 @@
 """
 from __future__ import annotations
 import base64, fcntl, json, math, stat, uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import os, re, select, socket, subprocess, time, signal, shutil, shlex, tempfile, urllib.parse, sys, hashlib
 from datetime import datetime, timezone
 
@@ -203,16 +203,18 @@ class Console:
         while True:
             if self._startup_check:
                 self._startup_check()
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 s.connect(self.sock_path)
                 s.setblocking(False)
-                self.s = s
-                return
-            except (FileNotFoundError, ConnectionRefusedError):
-                if time.monotonic() > deadline:
+            except BaseException as error:
+                s.close()
+                if not isinstance(error, (FileNotFoundError, ConnectionRefusedError)) or time.monotonic() > deadline:
                     raise
                 time.sleep(0.1)
+            else:
+                self.s = s
+                return
 
     def _drain(self, timeout: float, *, first_chunk: bool = False) -> bytes:
         end = time.monotonic() + timeout
@@ -452,7 +454,7 @@ class QemuVM:
         except (OSError, ValueError):
             return None
 
-    def start(self, *, clean_serial: bool = True):
+    def start(self, *, clean_serial: bool = True, pass_fds=()):
         if self.serial_sock and clean_serial:
             try: os.unlink(self.serial_sock)
             except FileNotFoundError: pass
@@ -463,7 +465,7 @@ class QemuVM:
         self.proc = subprocess.Popen(self._cmd(),
                                      stdout=self.logf or subprocess.DEVNULL,
                                      stderr=subprocess.STDOUT if self.logf else subprocess.DEVNULL,
-                                     start_new_session=True)
+                                     pass_fds=pass_fds, start_new_session=True)
         if self.daemonize and self.pidfile:
             # -daemonize 会二次 fork,pidfile 稍后才出现;等它(或 launcher 提前退出=失败)
             for _ in range(50):
@@ -845,7 +847,8 @@ def _kernel_args(kernel, initrd, append):
 
 
 @contextmanager
-def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _report=None, _signals=None):
+def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _report=None, _signals=None,
+       _node=None):
     """使用只读 base 及临时覆盖盘, 不启用默认网卡. 异常或命令失败时保留日志."""
     spec = load_image(image)
     if spec["transport"] != "serial":
@@ -854,8 +857,10 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
     directory = tempfile.mkdtemp(prefix="vmkit-run-")
     disk = os.path.join(directory, "disk.qcow2")
     sock = os.path.join(directory, "serial.sock")
-    machine = QemuVM(image, serial_sock=sock, disks=[{"path": disk, "format": "qcow2"}],
-                     mem=spec["memory"], smp=spec["cpus"], extra=["-nic", "none", *boot_args],
+    nics = _node._nics if _node else []
+    machine = QemuVM(_node.name if _node else image, serial_sock=sock, nics=nics,
+                     disks=[{"path": disk, "format": "qcow2"}], mem=spec["memory"], smp=spec["cpus"],
+                     extra=boot_args if nics else ["-nic", "none", *boot_args],
                      log_path=os.path.join(directory, "qemu.log"))
     machine._run_signals = _signals
     phase = "overlay"
@@ -865,7 +870,13 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
         if _signals:
             _signals.check()
         phase = "start"
-        machine.start()
+        if _node:
+            machine._lab = _node._lab
+            machine.start(pass_fds=tuple(s.fileno() for s in _node._ports))
+            for port in _node._ports:
+                port.close()
+        else:
+            machine.start()
         phase = "login"
         con = Console(sock, log_path=os.path.join(directory, "serial.log"))
         try:
@@ -906,6 +917,124 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, _repo
                                    if os.path.isfile(path := os.path.join(directory, name + ".log"))}
             elif not success or phase == "cleanup":
                 print(f"vmkit: {phase} failed; logs: {directory}", file=sys.stderr)
+
+
+class _LabNode:
+    def __init__(self, owner, name, image, networks):
+        self._lab, self.name, self.image = owner, name, image
+        self.networks = networks
+        self._ports, self._nics = [], []
+        self._guest = None
+
+    @property
+    def macs(self):
+        return tuple(nic['mac'] for nic in self._nics)
+
+    def _active(self):
+        if not self._guest or not self._lab._running:
+            raise RuntimeError('lab is not running')
+        self._lab._check()
+        return self._guest
+
+    def run(self, *args, **kwargs):
+        return self._active().run(*args, **kwargs)
+
+    def put(self, *args, **kwargs):
+        return self._active().put(*args, **kwargs)
+
+    def get(self, *args, **kwargs):
+        return self._active().get(*args, **kwargs)
+
+
+class _Lab:
+    def __init__(self, stack):
+        self._stack = stack
+        self._nodes = {}
+        self._hub = None
+        self._started = self._running = False
+
+    def add(self, name, *, image, networks=()):
+        if self._started:
+            raise RuntimeError('lab topology is frozen')
+        if not _valid_instance(name) or name in self._nodes:
+            raise ValueError('invalid or duplicate lab node name')
+        if not isinstance(networks, (list, tuple)) or not all(isinstance(n, str) and n for n in networks):
+            raise ValueError('networks must be an ordered list of LAN names')
+        node = _LabNode(self, name, image, tuple(networks))
+        self._nodes[name] = node
+        return node
+
+    def _check(self):
+        if self._hub is not None:
+            _check_startup(self._hub, 'lab network')
+
+    @contextmanager
+    def _network(self):
+        args = ['qemu-system-x86_64', '-machine', 'none', '-nodefaults', '-display', 'none',
+                '-monitor', 'none', '-serial', 'none']
+        lans, ports = {}, []
+        prefix = b'\x02' + os.urandom(3)
+        for node in self._nodes.values():
+            for lan in node.networks:
+                i = len(ports)
+                hub, guest = socket.socketpair()
+                self._stack.callback(hub.close)
+                self._stack.callback(guest.close)
+                ports.append(hub)
+                node._ports.append(guest)
+                mac = (prefix + i.to_bytes(2, 'big')).hex(':')
+                node._nics.append(dict(netdev=f'socket,id=n{i},fd={guest.fileno()}', mac=mac))
+                hubid = lans.setdefault(lan, len(lans))
+                args.extend(['-netdev', f'socket,id=n{i},fd={hub.fileno()}',
+                             '-netdev', f'hubport,id=h{i},hubid={hubid},netdev=n{i}'])
+        if not ports:
+            yield
+            return
+        with tempfile.NamedTemporaryFile(prefix='vmkit-hub-', suffix='.log', delete=False) as log:
+            hub = self._hub = QemuVM('lab-hub', log_path=log.name)
+            try:
+                hub.proc = subprocess.Popen(args, pass_fds=tuple(p.fileno() for p in ports),
+                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                            start_new_session=True)
+                for port in ports:
+                    port.close()
+                self._check()
+                yield
+            finally:
+                try:
+                    _stop_foreground(hub)
+                finally:
+                    if sys.exc_info()[0] is not None:
+                        print(f'vmkit: lab hub log: {log.name}', file=sys.stderr)
+        os.unlink(log.name)
+
+    def start(self):
+        if self._started or not self._nodes:
+            raise RuntimeError('lab requires nodes and can only start once')
+        self._started = True
+        try:
+            self._stack.enter_context(self._network())
+            for node in self._nodes.values():
+                node._guest = self._stack.enter_context(vm(node.image, _node=node))
+                self._check()
+            self._running = True
+        except BaseException:
+            self._stack.__exit__(*sys.exc_info())
+            raise
+
+
+@contextmanager
+def lab():
+    """隔离的临时二层网络和串口 VM, 显式 start 后可操作节点."""
+    with ExitStack() as stack:
+        group = _Lab(stack)
+        try:
+            yield group
+            if group._running:
+                group._check()
+        finally:
+            group._running = False
+            group._started = True
 
 
 # ===================== SSH 编排 =====================
@@ -1033,6 +1162,8 @@ def build_base(*, distro: str = "alpine", **kw):
 def _check_startup(vm, phase):
     if vm is None:  # Attached serial sessions have no local Popen handle.
         return
+    if getattr(vm, '_lab', None):
+        vm._lab._check()
     if getattr(vm, '_run_signals', None):
         vm._run_signals.check()
     rc = vm.proc.poll()

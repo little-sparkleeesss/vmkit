@@ -132,6 +132,50 @@ class KVMTests(unittest.TestCase):
             self.assertGreater(Path(report["logs"]["serial"]).stat().st_size, 0)
         return proc.returncode, report
 
+    def test_lab_isolation(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            import vmkit
+        finally:
+            sys.path.pop(0)
+
+        def address(node, index, ip):
+            dev = f'eth{index}'
+            mac = node.run(['cat', f'/sys/class/net/{dev}/address'], check=True).stdout.strip()
+            self.assertEqual(mac, node.macs[index])
+            node.run(f'ip link set {dev} up && ip addr add {ip}/24 dev {dev}', check=True)
+
+        def ping(node, ip, expected=0):
+            # Capture expected unreachable results without marking the VM failed.
+            result = node.run(f'ping -c 1 -W 1 {ip}; echo $?', timeout=10, check=True)
+            self.assertEqual(result.stdout.splitlines()[-1], str(expected), result.stdout)
+
+        with vmkit.lab() as first, vmkit.lab() as second:
+            client = first.add('client', image='alpine', networks=['lan'])
+            peer = first.add('peer', image='alpine', networks=['lan'])
+            router = first.add('router', image='alpine', networks=['lan', 'wan'])
+            server = first.add('server', image='alpine', networks=['wan'])
+            other = second.add('client', image='alpine', networks=['lan'])
+            remote = second.add('peer', image='alpine', networks=['lan'])
+            first.start()
+            second.start()
+            address(client, 0, '192.0.2.1')
+            address(peer, 0, '192.0.2.2')
+            address(router, 0, '192.0.2.3')
+            address(router, 1, '198.51.100.1')
+            address(server, 0, '198.51.100.2')
+            server.run('ip addr add 192.0.2.4/24 dev eth0', check=True)
+            address(other, 0, '192.0.2.1')
+            address(remote, 0, '192.0.2.5')
+            ping(client, '192.0.2.2')
+            ping(peer, '192.0.2.3')
+            ping(router, '192.0.2.1')
+            ping(router, '198.51.100.2')
+            ping(other, '192.0.2.5')
+            ping(client, '192.0.2.4', 1)
+            ping(client, '192.0.2.5', 1)
+            ping(other, '192.0.2.2', 1)
+
     def test_parallel_binary_roundtrips(self):
         def roundtrip(status):
             src = self.root / f"input-{status}"

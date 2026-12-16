@@ -54,6 +54,27 @@ with vmkit.vm("alpine") as guest:
 
 `guest.run` 返回 `subprocess.CompletedProcess`，字符串按 shell 脚本执行，列表按 argv 执行。每条命令在独立的 shell 中运行，不继承上条命令的 `cd` 或 `export`。只支持短命令和文本输出，编码后的串口命令行须小于 4096 字节。命令超时后应退出上下文。
 
+## 临时多机实验室
+
+```python
+import vmkit
+
+with vmkit.lab() as lab:
+    client = lab.add("client", image="alpine", networks=["lan"])
+    router = lab.add("router", image="alpine", networks=["lan", "wan"])
+    peer = lab.add("peer", image="alpine", networks=["lan"])
+    server = lab.add("server", image="alpine", networks=["wan"])
+    lab.start()
+    print(router.networks, router.macs)
+    client.run("ip link set eth0 up && ip addr add 192.0.2.1/24 dev eth0", check=True)
+    peer.run("ip link set eth0 up && ip addr add 192.0.2.2/24 dev eth0", check=True)
+    client.run("ping -c 1 192.0.2.2", check=True)
+```
+
+`lab.start()` 按添加顺序启动独立的临时串口 VM，登录成功后节点支持 `run`、`put` 和 `get`。`networks` 的顺序决定 QEMU 网卡顺序，`macs` 给出相应的 MAC 地址，guest 接口名请按镜像实际配置确认。省略 `networks` 就没有网卡。不会自动分配 IP 或配置路由。
+
+同一实验中同名网络连接到同一个二层 Hub。每个有网络的实验额外启动一个无 guest 的 QEMU 进程，通过 Unix socketpair 转发，不创建宿主机网桥、不监听网络端口、不接外网。不同实验即使网络同名也互相隔离。要求 QEMU 支持 `socket` 和 `hubport` 网络后端。启动中途失败会回滚已启动的节点，离开上下文时自动停止 VM 和 Hub。
+
 ### 用自己的内核启动一次性 VM
 
 `run` 和 `vm()` 可以绕过盘内引导程序，使用宿主机上的 Linux 内核和可选的 initramfs。仍使用原镜像的临时覆盖盘、无网卡配置和 Alpine 串口登录。以下仅示范根文件系统标签确实为 `test` 的情况：
