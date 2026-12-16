@@ -79,10 +79,13 @@ class Console:
         self.sock_path = sock_path
         self.buf = bytearray()
         self.log = open(log_path, "ab") if log_path else None
+        self._startup_check = None
 
     def connect(self, timeout: float = 30.0):
         deadline = time.monotonic() + timeout
         while True:
+            if self._startup_check:
+                self._startup_check()
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 s.connect(self.sock_path)
@@ -126,6 +129,8 @@ class Console:
         rx = re.compile(pattern, re.DOTALL)
         end = time.monotonic() + timeout
         while True:
+            if self._startup_check:
+                self._startup_check()
             m = rx.search(self.buf)
             if m:
                 matched = bytes(self.buf[: m.end()])
@@ -584,6 +589,30 @@ def build_base(*, distro: str = "alpine", **kw):
     return BUILDERS[distro](**kw)
 
 
+def _check_startup(vm, phase):
+    rc = vm.proc.poll()
+    if rc is not None:
+        raise RuntimeError(f"{vm.name}: {phase}: QEMU exited early (rc={rc}); see {vm.log_path}")
+
+
+def _build_login(vm, con):
+    phase = "serial connect"
+    con._startup_check = lambda: _check_startup(vm, phase)
+    try:
+        con.connect(30)
+        phase = "guest login"
+        login_alpine(con, 150)
+    except (Timeout, OSError) as error:
+        _check_startup(vm, phase)
+        if phase == "serial connect" and isinstance(error, (FileNotFoundError, ConnectionRefusedError)):
+            raise Timeout(f"{vm.name}: {phase}: timeout after 30s; see {vm.log_path}; {error}") from error
+        if isinstance(error, Timeout):
+            raise Timeout(f"{vm.name}: {phase}: guest readiness timeout; see {vm.log_path}; {error}") from error
+        raise
+    finally:
+        con._startup_check = None
+
+
 def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_ISO,
                  apk_repos: list | None = None, mem: int = 1536, smp: int = 2,
                  size_gb: int = 2, http_port: int = 8080):
@@ -633,8 +662,7 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
         vm.start()
         try:
             con = Console(sock, log_path=out_raw + ".console.log")
-            con.connect(30)
-            login_alpine(con, 150)
+            _build_login(vm, con)
             print("== build shell ok ==", flush=True)
 
             def step(name, cmd, to=60):
@@ -989,13 +1017,13 @@ class VMGroup:
                         print(name, vm.proc.pid, file=pids, flush=True)
                         deadline = time.monotonic() + 5
                         while not os.path.lexists(sock):
-                            if vm.proc.poll() is not None or time.monotonic() >= deadline:
-                                raise RuntimeError(f"{name}: no serial socket; see {log}")
+                            _check_startup(vm, "serial socket")
+                            if time.monotonic() >= deadline:
+                                raise Timeout(f"{name}: serial socket: timeout after 5s; see {log}")
                             time.sleep(0.05)
                         rec["sock"] = self._identity(sock, stat.S_IFSOCK)
                         self._save()
-                        if vm.proc.poll() is not None:
-                            raise RuntimeError(f"{name}: QEMU exited; see {log}")
+                        _check_startup(vm, "serial socket")
                         print(f"  {name:12s} pid={vm.proc.pid} mem={vm.mem} nics={len(nics)}", flush=True)
                 print(f">> {len(self.vms)} VMs launched. socks: {self.logs_dir}/<name>.sock", flush=True)
             except BaseException as error:

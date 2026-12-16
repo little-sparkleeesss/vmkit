@@ -57,6 +57,47 @@ class GroupTests(unittest.TestCase):
         self.assertFalse(list(self.logs.glob("*.sock")))
         self.assertTrue(self.base.exists())
 
+    def test_serial_startup_errors(self):
+        self.mock("vmkit.subprocess.Popen", return_value=self.proc)
+        self.proc.poll.return_value = 9
+        with self.assertRaisesRegex(RuntimeError, r"a: serial socket: QEMU exited early .*rc=9.*a.qemu.log"):
+            self.g.launch(self.spec)
+        self.assert_clean()
+        self.proc.poll.return_value = None
+        with patch("vmkit.time.monotonic", side_effect=[0, 6]):
+            with self.assertRaisesRegex(vmkit.Timeout, "a: serial socket: timeout.*a.qemu.log"):
+                self.g.launch(self.spec)
+        self.assert_clean()
+
+    def test_build_connect_timeout(self):
+        vm = vmkit.QemuVM("builder", log_path="build.qemu.log")
+        vm.proc = self.proc
+        for error in (FileNotFoundError, ConnectionRefusedError):
+            with self.subTest(error=error), patch("vmkit.socket.socket") as sock, \
+                    patch("vmkit.time.monotonic", side_effect=[0, 31]):
+                sock.return_value.connect.side_effect = error
+                with self.assertRaisesRegex(vmkit.Timeout, "serial connect: timeout.*build.qemu.log"):
+                    vmkit._build_login(vm, vmkit.Console("dummy"))
+
+    def test_build_login_errors(self):
+        vm = vmkit.QemuVM("builder", log_path="build.qemu.log")
+        vm.proc = self.proc
+        con = vmkit.Console("dummy")
+        with patch("vmkit.socket.socket") as sock:
+            vm.proc.poll.return_value = 2
+            with self.assertRaisesRegex(RuntimeError, "builder: serial connect: QEMU.*rc=2.*build.qemu.log"):
+                vmkit._build_login(vm, con)
+            sock.assert_not_called()
+        with patch.object(con, "connect"), patch.object(con, "send"), patch.object(con, "_drain"):
+            vm.proc.poll.return_value = 3
+            with self.assertRaisesRegex(RuntimeError, "builder: guest login: QEMU.*rc=3.*build.qemu.log"):
+                vmkit._build_login(vm, con)
+            vm.proc.poll.return_value = None
+            with patch("vmkit.login_alpine", side_effect=vmkit.Timeout("tail=boot")):
+                with self.assertRaisesRegex(vmkit.Timeout, "guest login: guest readiness timeout.*build.qemu.log.*tail=boot"):
+                    vmkit._build_login(vm, con)
+        self.assertIsNone(con._startup_check)
+
     def test_partial_launch(self):
         with self.assertRaisesRegex(OSError, "start failed"):
             self.g.launch({**self.spec, "b": {"nics": []}})
