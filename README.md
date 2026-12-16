@@ -39,7 +39,7 @@ python3 vmkit.py cp --dir runs/test1/logs vm1:/tmp/report ./report
 
 `--` 后按参数原样传递，管道等 shell 语法请显式使用 `sh -c`。`--timeout` 只限制命令执行，默认 30 秒。stdout 只输出命令的串口文本（合并 guest stdout 和 stderr）。退出码跟随 guest，vmkit 超时返回 124、运行环境错误返回 125，guest 也可能返回相同的值。失败时 stderr 提示阶段和保留的日志目录。成功后删除临时目录，无法确认 QEMU 退出时保留覆盖盘。串口日志可能含命令和输出，请按敏感数据处理。
 
-`python3 vmkit.py run alpine --json -- uname -r` 在参数解析成功后只向 stdout 输出一个 JSON 对象，进程退出码与文本模式相同。`ok` 表示命令和运行流程都成功。`phase` 为 `completed` 表示流程已完成，命令本身仍可能失败。`returncode` 和 `stdout` 是 guest 结果，未取得结果时分别为 `null` 和空字符串。`error` 为 `null` 时，即使返回码是 124 或 125 也来自 guest。vmkit 失败时 `error.code` 为 `timeout` 或 `infrastructure`，`error.message` 和 `phase` 说明原因及阶段。`cleanup` 为 `not_needed`、`completed` 或 `failed`，`logs` 列出保留的日志文件，`collected` 列出已发布的宿主机路径。收集或清理失败不会丢弃此前取得的 guest 结果。
+`python3 vmkit.py run alpine --json -- uname -r` 在参数解析成功后只向 stdout 输出一个 JSON 对象，进程退出码与文本模式相同。`ok` 表示命令和运行流程都成功。`phase` 为 `completed` 表示流程已完成，命令本身仍可能失败。`returncode` 和 `stdout` 是 guest 结果，未取得结果时分别为 `null` 和空字符串。`error` 为 `null` 时，即使返回码是 124 或 125 也来自 guest。vmkit 失败时 `error.code` 为 `timeout`、`cancelled` 或 `infrastructure`，`error.message` 和 `phase` 说明原因及阶段。`cleanup` 为 `not_needed`、`completed` 或 `failed`，`logs` 列出保留的日志文件，`collected` 列出已发布的宿主机路径。收集或清理失败不会丢弃此前取得的 guest 结果。
 
 ```python
 import vmkit
@@ -204,6 +204,18 @@ python3 vmkit.py exec --ssh --check --port 2222 --user tester 127.0.0.1 'uname -
   且 QEMU 拒绝单字符十六进制段(`52:54:00:00:00:a` 非法),必须两位(`52:54:00:00:00:0a`)。
 - **非 Alpine 发行版**:`login_alpine` 是 Alpine 登录流程;其他发行版需自行实现等价的 `login_*`。
   串口驱动(`Console`/`run_cmd`)本身 OS 无关。
+
+## CI 取消与实机回归
+
+取消任务时向 `run` 进程发送 SIGTERM 或 SIGINT，并预留清理时间。CLI 在下一个检查点取消，正常清理后分别返回 143 或 130，JSON 的 `error.code` 为 `cancelled`。SIGKILL 无法触发清理。Python 上下文不接管调用方的信号处理。
+
+实机测试默认跳过。准备好 `alpine` 串口镜像后，在项目根目录运行：
+
+```bash
+VMKIT_TEST_IMAGE=alpine python3 tests/test_kvm.py -v
+```
+
+测试并发文件往返、非零退出、超时及取消，检查临时资源与日志，并比较测试前后的 base SHA-256。测试期间不要重建镜像。
 
 ## 开发:pre-commit 钩子
 自包含、零外部依赖(bash + python3 标准库),随仓库版本管理(`hooks/`):

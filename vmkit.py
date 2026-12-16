@@ -827,7 +827,7 @@ def _stop_foreground(machine):
 
 
 @contextmanager
-def vm(image: str, *, _report=None):
+def vm(image: str, *, _report=None, _signals=None):
     """使用只读 base 及临时覆盖盘, 不启用默认网卡. 异常或命令失败时保留日志."""
     spec = load_image(image)
     if spec["transport"] != "serial":
@@ -838,10 +838,13 @@ def vm(image: str, *, _report=None):
     machine = QemuVM(image, serial_sock=sock, disks=[{"path": disk, "format": "qcow2"}],
                      mem=spec["memory"], smp=spec["cpus"], extra=["-nic", "none"],
                      log_path=os.path.join(directory, "qemu.log"))
+    machine._run_signals = _signals
     phase = "overlay"
     success = False
     try:
         create_overlay(spec["disk"], disk, backing_format=spec["format"])
+        if _signals:
+            _signals.check()
         phase = "start"
         machine.start()
         phase = "login"
@@ -1011,6 +1014,8 @@ def build_base(*, distro: str = "alpine", **kw):
 def _check_startup(vm, phase):
     if vm is None:  # Attached serial sessions have no local Popen handle.
         return
+    if getattr(vm, '_run_signals', None):
+        vm._run_signals.check()
     rc = vm.proc.poll()
     if rc is not None:
         raise RuntimeError(f"{vm.name}: {phase}: QEMU exited early (rc={rc}); see {vm.log_path}")
@@ -1691,14 +1696,43 @@ def _collect_spec(value):
     return remote, local
 
 
+class _RunCancelled(BaseException):
+    pass
+
+
+class _RunSignals:
+    # Do not raise inside Popen or cleanup: wait for a safe cancellation point.
+    def __init__(self):
+        self.signum = None
+
+    def request(self, signum, frame):
+        self.signum = self.signum or signum
+
+    def check(self):
+        if self.signum is not None:
+            raise _RunCancelled(self.signum)
+
+    def __enter__(self):
+        self.previous = {s: signal.signal(s, self.request) for s in (signal.SIGINT, signal.SIGTERM)}
+        return self
+
+    def __exit__(self, *exc):
+        for s, handler in self.previous.items():
+            signal.signal(s, handler)
+        if exc[0] is None:
+            self.check()
+
+
 def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False):
     report = dict(ok=False, phase="image", returncode=None, stdout="", error=None,
                   cleanup="not_needed", logs={}, collected=[])
     try:
-        with vm(image, _report=report if as_json else None) as guest:
+        with _RunSignals() as signals, vm(image, _report=report if as_json else None, _signals=signals) as guest:
+            signals.check()
             report["phase"] = "upload"
             for local, remote in copies:
                 guest.put(local, remote)
+                signals.check()
             report["phase"] = "command"
             result = guest.run(argv, timeout=timeout)
             report.update(returncode=result.returncode, stdout=result.stdout)
@@ -1710,6 +1744,13 @@ def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False):
                 report["collected"].append(local)
         rc = result.returncode
         report.update(ok=rc == 0, phase="completed")
+    except _RunCancelled as error:
+        signum = error.args[0]
+        rc = 128 + signum
+        message = f"cancelled by {signal.Signals(signum).name}"
+        report["error"] = dict(code="cancelled", message=message)
+        if not as_json:
+            print(f"run {image}: {message}", file=sys.stderr)
     except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         timed_out = isinstance(error, Timeout)
         rc = 124 if timed_out else 125

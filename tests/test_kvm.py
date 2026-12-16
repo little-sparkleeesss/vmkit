@@ -1,0 +1,134 @@
+"""Opt in with VMKIT_TEST_IMAGE=alpine python3 tests/test_kvm.py -v."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@unittest.skipUnless(os.environ.get("VMKIT_TEST_IMAGE") == "alpine",
+                     "set VMKIT_TEST_IMAGE=alpine to enable real KVM tests")
+class KVMTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        descriptor = ROOT / "images/alpine/image.json"
+        image = json.loads(descriptor.read_text(encoding="utf-8"))
+        cls.base = descriptor.parent / image["disk"]
+        cls.before = sha256(cls.base)
+
+    @classmethod
+    def tearDownClass(cls):
+        if sha256(cls.base) != cls.before:
+            raise AssertionError("base image changed during KVM tests")
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="vk-", dir="/tmp"))
+        self.addCleanup(self.cleanup_run)
+
+    def cleanup_run(self):
+        # Do not delete a potentially live overlay if vmkit could not stop QEMU.
+        if list(self.root.rglob("*.qcow2")) or list(self.root.rglob("*.sock")):
+            self.fail(f"VM resources remain; inspect {self.root}")
+        shutil.rmtree(self.root)
+
+    def cli(self, tmpdir, *args, cancel=None):
+        tmpdir.mkdir()
+        cmd = [sys.executable, "vmkit.py", "run", "alpine", "--json", *args]
+        env = dict(os.environ, TMPDIR=str(tmpdir))
+        with subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                if cancel:
+                    import time
+                    deadline = time.monotonic() + 180
+                    while proc.poll() is None and time.monotonic() < deadline:
+                        if any(b'guest-ready' in f.read_bytes() for f in tmpdir.glob('*/serial.log')):
+                            proc.send_signal(cancel)
+                            break
+                        time.sleep(0.1)
+                out, err = proc.communicate(timeout=20 if cancel else 300)
+            except subprocess.TimeoutExpired:
+                # Give the CLI's own finally blocks a chance to reap its QEMU.
+                proc.send_signal(signal.SIGINT)
+                proc.communicate()
+                self.fail("vmkit CLI exceeded the 300s watchdog")
+        try:
+            report = json.loads(out)
+        except json.JSONDecodeError:
+            self.fail(f"invalid JSON, exit={proc.returncode}, stderr={err[-500:]}")
+        self.assertEqual(report["cleanup"], "completed", report)
+        self.assertFalse(list(tmpdir.rglob("*.qcow2")))
+        self.assertFalse(list(tmpdir.rglob("*.sock")))
+        if report["ok"]:
+            self.assertEqual(report["logs"], {})
+            self.assertEqual(list(tmpdir.iterdir()), [])
+        else:
+            self.assertEqual(set(report["logs"]), {"serial", "qemu"}, report)
+            for key, value in report["logs"].items():
+                path = Path(value)
+                self.assertEqual(path.parent.parent, tmpdir)
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.name, key + ".log")
+            self.assertGreater(Path(report["logs"]["serial"]).stat().st_size, 0)
+        return proc.returncode, report
+
+    def test_parallel_binary_roundtrips(self):
+        def roundtrip(status):
+            src = self.root / f"input-{status}"
+            dst = self.root / f"output-{status}"
+            payload = bytes([status]) + bytes(range(256))
+            src.write_bytes(payload)
+            rc, report = self.cli(self.root / f"run-{status}",
+                                  "--cp", str(src), "alpine:/tmp/input",
+                                  "--cp", "alpine:/tmp/output", str(dst),
+                                  "--", "sh", "-c", f"cp /tmp/input /tmp/output && printf ok; exit {status}")
+            self.assertEqual(rc, status, report)
+            self.assertEqual(report["returncode"], status)
+            self.assertEqual(report["ok"], status == 0)
+            self.assertEqual(report["phase"], "completed")
+            self.assertIsNone(report["error"])
+            self.assertEqual(report["stdout"], "ok")
+            self.assertEqual(report["collected"], [str(dst)])
+            self.assertEqual(dst.read_bytes(), payload)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(roundtrip, (0, 37)))
+
+    def test_cancellation(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig):
+                rc, report = self.cli(self.root / sig.name, '--', 'sh', '-c',
+                                      'echo guest-ready; sleep 25', cancel=sig)
+                self.assertEqual(rc, 128 + sig, report)
+                self.assertEqual(report['phase'], 'command')
+                self.assertEqual(report['error']['code'], 'cancelled')
+                self.assertIsNone(report['returncode'])
+
+    def test_command_timeout(self):
+        rc, report = self.cli(self.root / "timeout", "--timeout", "1", "--", "sleep", "10")
+        self.assertEqual(rc, 124, report)
+        self.assertFalse(report["ok"])
+        self.assertIsNone(report["returncode"])
+        self.assertEqual(report["phase"], "command")
+        self.assertEqual(report["error"]["code"], "timeout")
+
+
+if __name__ == "__main__":
+    unittest.main()
