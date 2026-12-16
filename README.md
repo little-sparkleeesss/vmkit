@@ -17,13 +17,25 @@ vmkit 是单文件库,三种方式任选:
 ```bash
 python3 vmkit.py run alpine -- uname -a
 python3 vmkit.py run alpine --timeout 60 -- sh -c 'uname -r && test -e /dev/net/tun'
-python3 vmkit.py run alpine --copy ./build/app:/tmp/app --copy ./input:/tmp/input -- /tmp/app /tmp/input
-python3 vmkit.py run alpine --collect /tmp/result:./result -- sh -c 'uname -a > /tmp/result'
+python3 vmkit.py run alpine \
+    --cp ./build/app alpine:/tmp/app \
+    --cp alpine:/tmp/result ./result \
+    -- sh -c '/tmp/app > /tmp/result'
 ```
 
-`--copy` 可重复，依次通过串口上传单个普通文件，不需要网络或共享目录。guest 目标必须是绝对文件路径，父目录须已存在。每个文件最多 8 MiB，单独限时 900 秒，支持二进制及空文件。串口传输较慢，建议优先用于小文件。上传到同目录临时文件并校验 SHA-256 后才替换目标，失败则不执行测试命令。目标权限为 `0600` 加源文件的可执行位。guest 需要 `stty`、`mktemp`、`sha256sum` 等 Alpine 常用工具。
+文件传输统一用 `cp 源 目标`。只有一端写成 `名称:/绝对路径`，在前表示取回，在后表示上传。一次性 `run` 的名称就是镜像名，`--cp` 可重复，先上传，再执行命令，最后取回。旧参数 `--copy LOCAL:/PATH` 和 `--collect /PATH:LOCAL` 仍可用。含冒号的本地文件名请加 `./` 前缀。
 
-`--collect /guest/path:LOCAL` 可重复。命令完成后即使返回非零也依次收集，命令超时或断线时不收集。只收集 guest 普通文件，每个文件最多 8 MiB，默认限时 900 秒。宿主机目标必须是可信已有目录中的新文件，拒绝符号链接和覆盖。逐个文件校验长度与 SHA-256 后以 `0600` 权限原子发布，文件系统须支持硬链接。首个收集失败时停止并返回 125（超时 124），已发布的文件不回滚。校验只保证传输一致，来自 guest 的内容仍须视为不可信。
+对已经启动并进入 Alpine shell 的 VM，直接用实例名，不会新建或停止 VM。默认连接 `logs/<名称>.sock`，其他串口目录用 `--dir` 指定。同一串口一次只连接一个客户端。
+
+```bash
+python3 vmkit.py cp ./input vm1:/tmp/input
+python3 vmkit.py cp vm1:/tmp/result ./result
+python3 vmkit.py cp --dir runs/test1/logs vm1:/tmp/report ./report
+```
+
+上传通过串口发送单个普通文件，不需要网络或共享目录。guest 目标必须是绝对文件路径，父目录须已存在。每个文件最多 8 MiB，单独限时 900 秒，支持二进制及空文件。串口传输较慢，建议优先用于小文件。上传到同目录临时文件并校验 SHA-256 后才替换目标，失败则不执行测试命令。目标权限为 `0600` 加源文件的可执行位。guest 需要 `stty`、`mktemp`、`sha256sum` 等 Alpine 常用工具。
+
+取回文件时，`run` 在命令完成后即使返回非零也依次收集，命令超时或断线时不收集。只收集 guest 普通文件，每个文件最多 8 MiB，默认限时 900 秒。宿主机目标必须是可信已有目录中的新文件，拒绝符号链接和覆盖。逐个文件校验长度与 SHA-256 后以 `0600` 权限原子发布，文件系统须支持硬链接。首个收集失败时停止并返回 125（超时 124），已发布的文件不回滚。校验只保证传输一致，来自 guest 的内容仍须视为不可信。
 
 `--` 后按参数原样传递，管道等 shell 语法请显式使用 `sh -c`。`--timeout` 只限制命令执行，默认 30 秒。stdout 只输出命令的串口文本（合并 guest stdout 和 stderr）。退出码跟随 guest，vmkit 超时返回 124、运行环境错误返回 125，guest 也可能返回相同的值。失败时 stderr 提示阶段和保留的日志目录。成功后删除临时目录，无法确认 QEMU 退出时保留覆盖盘。串口日志可能含命令和输出，请按敏感数据处理。
 

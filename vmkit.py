@@ -1009,6 +1009,8 @@ def build_base(*, distro: str = "alpine", **kw):
 
 
 def _check_startup(vm, phase):
+    if vm is None:  # Attached serial sessions have no local Popen handle.
+        return
     rc = vm.proc.poll()
     if rc is not None:
         raise RuntimeError(f"{vm.name}: {phase}: QEMU exited early (rc={rc}); see {vm.log_path}")
@@ -1720,6 +1722,44 @@ def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False):
     return rc
 
 
+def _cp_pair(src, dst, parser):
+    # A colon before the first slash identifies the guest, as in scp.
+    def endpoint(value):
+        if not value or value.endswith('/'):
+            parser.error('cp requires file paths')
+        if ':' not in value.split('/', 1)[0]:
+            return None, value
+        name, _, path = value.partition(':')
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name) or not path.startswith('/'):
+            parser.error('expected NAME:/absolute/guest/path')
+        return name, path
+
+    source, src = endpoint(src)
+    target, dst = endpoint(dst)
+    if bool(source) == bool(target):
+        parser.error('exactly one endpoint must be NAME:/absolute/guest/path')
+    return source or target, bool(source), (src, dst)
+
+
+def _cp_cli(ns, parser):
+    name, download, paths = _cp_pair(ns.src, ns.dst, parser)
+    con = Console(os.path.join(ns.dir, name + '.sock'))
+    try:
+        con.connect(10)
+        login_alpine(con, 60)
+        guest = Guest(None, con, ns.dir)
+        if download:
+            guest.get(*paths)
+        else:
+            guest.put(*paths)
+        return 0
+    except (Timeout, OSError, ValueError, RuntimeError) as error:
+        print(f'cp {name}: {error}', file=sys.stderr)
+        return 124 if isinstance(error, Timeout) else 125
+    finally:
+        con.close()
+
+
 def _cli() -> int:
     import argparse, json
     argv = sys.argv[1:]
@@ -1737,7 +1777,15 @@ def _cli() -> int:
     ap = argparse.ArgumentParser(prog="vmkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [--copy LOCAL:/PATH]... [--collect /PATH:LOCAL]... [--timeout N] -- COMMAND [ARG ...]")
+    cp = sub.add_parser('cp', help='通过串口复制文件, 仅一端为 NAME:/PATH',
+                        description='上传: cp LOCAL NAME:/PATH; 下载: cp NAME:/PATH LOCAL')
+    cp.add_argument('--dir', default='logs', help='串口目录, 默认 logs')
+    cp.add_argument('src')
+    cp.add_argument('dst')
+
+    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [--cp SRC DST]... [--timeout N] -- COMMAND [ARG ...]")
+    rp.add_argument('--cp', nargs=2, action='append', default=[], metavar=('SRC', 'DST'),
+                    help='一端为 IMAGE:/PATH, 执行前上传或执行后下载, 可重复')
     rp.add_argument("--copy", type=_copy_spec, action="append", default=[], metavar="LOCAL:/PATH",
                     help="测试前上传普通文件到 guest 绝对路径, 可重复, 每个文件最多 8 MiB")
     rp.add_argument("--collect", type=_collect_spec, action="append", default=[], metavar="/PATH:LOCAL",
@@ -1827,9 +1875,16 @@ def _cli() -> int:
             rp.error("expected -- COMMAND [ARG ...]")
         if not math.isfinite(ns.timeout) or ns.timeout <= 0:
             rp.error("--timeout must be positive and finite")
+        for src, dst in ns.cp:
+            name, download, paths = _cp_pair(src, dst, rp)
+            if name != ns.image:
+                rp.error(f'--cp guest must be {ns.image}:/PATH')
+            (ns.collect if download else ns.copy).append(paths)
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json)
 
     ns = ap.parse_args(argv)
+    if ns.cmd == 'cp':
+        return _cp_cli(ns, cp)
 
     if ns.cmd == "doctor":
         report = doctor(ns.image, deep=ns.deep)
