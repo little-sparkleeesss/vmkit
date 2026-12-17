@@ -564,6 +564,23 @@ class RunTests(unittest.TestCase):
         self.assertEqual(raised.exception.returncode, 41)
         self.assertLogsOnly()
 
+    def test_guest_run_validation_does_not_mark_failed(self):
+        guest = self.make_guest()
+        for command, timeout in [('true', 0), ({'echo': 'hello'}, 30), ('x' * 3000, 30)]:
+            with self.subTest(command=type(command), timeout=timeout), self.assertRaises(ValueError):
+                guest.run(command, timeout=timeout)
+        self.assertFalse(guest.failed)
+        self.send.assert_not_called()
+
+    def test_guest_run_execution_failure_still_marks_failed(self):
+        self.rc = 3
+        guest = self.make_guest()
+        with patch.object(vmkit, "_check_startup"):
+            result = guest.run("false", timeout=10)
+        self.assertEqual(result.returncode, 3)
+        self.assertTrue(guest.failed)
+        self.send.assert_called_once()
+
 
 class FramingTests(unittest.TestCase):
     def test_split_exit_code(self):

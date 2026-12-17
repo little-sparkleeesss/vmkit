@@ -189,13 +189,44 @@ def doctor(image: str | None = None, *, deep: bool = False) -> dict:
 
 
 # ===================== 串口驱动 =====================
+def _positive_timeout(timeout):
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or timeout <= 0 or (isinstance(timeout, float) and not math.isfinite(timeout))):
+        raise ValueError("timeout must be a positive finite number")
+    return timeout
+
+
 def _shell_command(command, timeout):
-    if not math.isfinite(timeout) or timeout <= 0 or not command:
-        raise ValueError("expected a command and a positive finite timeout")
-    script = command if isinstance(command, str) else shlex.join(command)
+    _positive_timeout(timeout)
+    if isinstance(command, str):
+        if not command:
+            raise ValueError("expected a non-empty command")
+        script = command
+    elif isinstance(command, (list, tuple)):
+        if not command or not all(isinstance(arg, str) for arg in command):
+            raise ValueError("argv must be a non-empty list of strings")
+        script = shlex.join(command)
+    else:
+        raise ValueError("command must be a shell string or argv list")
     if "\0" in script:
         raise ValueError("NUL in command")
     return script
+
+
+def _prepare_serial_command(command, timeout):
+    script = _shell_command(command, timeout)
+    # 避免命令中的控制字符干扰 tty. 尾部哨兵防止命令替换吃掉末尾换行.
+    encoded = base64.b64encode((script + ".").encode()).decode()
+    token = uuid.uuid4().hex
+    line = (f"v=$(printf %s {encoded} | base64 -d) && "
+            f"printf '%s:begin\\n' {token} && sh -c \"${{v%.}}\" </dev/null; "
+            f"printf '%s:end:%d\\n' {token} $?")
+    if len(line) >= 4096:
+        raise ValueError("command exceeds serial line limit")
+    # 起止标记不会出现在回显中. 必须收到完整退出码和换行, 不能只取首位.
+    start = token.encode() + rb":begin\r?\n"
+    end = token.encode() + rb":end:(\d+)\r?\n"
+    return line, start, end
 
 
 class Console:
@@ -311,20 +342,17 @@ class Console:
 
     def run(self, command, timeout: float = 30, check: bool = False):
         """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
-        script = _shell_command(command, timeout)
-        # 避免命令中的控制字符干扰 tty. 尾部哨兵防止命令替换吃掉末尾换行.
-        encoded = base64.b64encode((script + ".").encode()).decode()
-        token = uuid.uuid4().hex
-        line = (f"v=$(printf %s {encoded} | base64 -d) && "
-                f"printf '%s:begin\\n' {token} && sh -c \"${{v%.}}\" </dev/null; "
-                f"printf '%s:end:%d\\n' {token} $?")
-        if len(line) >= 4096:
-            raise ValueError("command exceeds serial line limit")
-        # 起止标记不会出现在回显中. 必须收到完整退出码和换行, 不能只取首位.
-        start = token.encode() + rb":begin\r?\n"
-        end = token.encode() + rb":end:(\d+)\r?\n"
+        prepared = _prepare_serial_command(command, timeout)
+        return self._run_prepared(prepared, command, timeout, check)
+
+    def _run_prepared(self, prepared, command, timeout: float, check: bool):
+        line, start, end = prepared
         self.sendline(line)
-        raw = self.read_until(end, timeout=timeout)
+        try:
+            raw = self.read_until(end, timeout=timeout)
+        except Timeout:
+            self.buf.clear()
+            raise
         begin = re.search(start, raw)
         finish = re.search(end, raw)
         if not begin:
@@ -666,8 +694,7 @@ def _check_upload(st):
 
 
 def _check_transfer(remote, timeout):
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError('expected a positive finite timeout')
+    _positive_timeout(timeout)
     if not remote.startswith('/') or remote.endswith('/') or '\0' in remote:
         raise ValueError('expected an absolute guest file path')
 
@@ -839,10 +866,11 @@ class Guest:
     def run(self, command, timeout: float = 30, check: bool = False):
         """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
         con = self.console
+        prepared = _prepare_serial_command(command, timeout)
         previous = con._startup_check
         con._startup_check = lambda: _check_startup(self.machine, 'command')
         try:
-            result = con.run(command, timeout=timeout, check=check)
+            result = con._run_prepared(prepared, command, timeout, check)
             self.failed |= result.returncode != 0
             return result
         except BaseException:

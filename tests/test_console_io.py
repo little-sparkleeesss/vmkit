@@ -248,6 +248,55 @@ class ConsoleIOTests(unittest.TestCase):
                 vmkit.Console(self.path).connect(timeout=1)
             s.close.assert_called_once()
 
+    # ---- command preparation, timeout cleanup and input validation ----
+
+    def test_console_run_timeout_clears_buffer_and_keeps_tail_diagnostic(self):
+        con, peer = self.pair()
+
+        def flood(line):
+            peer.sendall(b"echo ...\r\n" + b"x" * 70000)
+
+        con.sendline = flood
+        with self.assertRaises(vmkit.Timeout) as raised:
+            con.run("sleep 100", timeout=0.05)
+        self.assertEqual(con.buf, b"")
+        self.assertIn("tail=", str(raised.exception))
+        self.assertIn("xxxx", str(raised.exception))
+
+    def test_read_until_timeout_still_preserves_buffer(self):
+        con, peer = self.pair()
+        peer.sendall(b"partial")
+        with self.assertRaises(vmkit.Timeout):
+            con.read_until(rb"never-arrives", timeout=0.05)
+        self.assertEqual(bytes(con.buf), b"partial")
+
+    def test_console_run_serial_line_limit_boundary(self):
+        line, _, _ = vmkit._prepare_serial_command("a" * 2942, 1)
+        self.assertLess(len(line), 4096)
+        for command in ("a" * 2943, ["a" * 2943]):
+            with self.subTest(command=type(command)), self.assertRaisesRegex(ValueError, "serial line limit"):
+                vmkit._prepare_serial_command(command, 1)
+        con, _ = self.pair()
+        sent = []
+        con.sendline = sent.append
+        with self.assertRaisesRegex(ValueError, "serial line limit"):
+            con.run("a" * 2943, timeout=1)
+        self.assertEqual(sent, [])
+
+    def test_shell_command_input_validation(self):
+        con, _ = self.pair()
+        sent = []
+        con.sendline = sent.append
+        for command in ({"echo": "hello"}, {"echo"}, b"id", set(), [], (), [1], ("true", None), ""):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                con.run(command, timeout=1)
+        for timeout in (None, True, 0, -1, float("nan"), float("inf"), "1"):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                con.run("true", timeout=timeout)
+        self.assertEqual(sent, [])
+        self.assertEqual(vmkit._shell_command(["printf", "a b", "", "$x"], 1),
+                         "printf 'a b' '' '$x'")
+
 
 if __name__ == "__main__":
     unittest.main()
