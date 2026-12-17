@@ -360,6 +360,11 @@ def make_seed_iso(out_iso: str, *, user_data: str, meta_data: str,
     return out_iso
 
 
+def _qemu_value(value):
+    """Escape one value in QEMU comma-separated options, never a whole argv item."""
+    return str(value).replace(',', ',,')
+
+
 class QemuVM:
     """启动/停止一个 QEMU VM(KVM;盘格式可配;串口走 unix socket 或 file)。
 
@@ -430,7 +435,7 @@ class QemuVM:
         fmt = d.get("format", "raw")
         iface = d.get("if", d.get("bus", "virtio"))
         index = d.get("index", i)
-        s = f"file={path},if={iface},format={fmt},index={index}"
+        s = f"file={_qemu_value(path)},if={iface},format={fmt},index={index}"
         extra = d.get("extra")
         if extra:
             s += f",{extra}"
@@ -444,7 +449,14 @@ class QemuVM:
               "-display", self.display]
         if self.no_reboot:
             c += ["-no-reboot"]
-        c += ["-name", self.name, "-serial", self._serial_arg(), "-monitor", "none"]
+        c += ["-name", self.name]
+        if self.serial is None and self.serial_sock and ',' in str(self.serial_sock):
+            # Legacy -serial unix:... splits at the first comma before parsing options.
+            c += ['-chardev', f'socket,id=vmkit_uart,path={_qemu_value(self.serial_sock)},server=on,wait=off',
+                  '-serial', 'chardev:vmkit_uart']
+        else:
+            c += ['-serial', self._serial_arg()]
+        c += ['-monitor', 'none']
         if self.machine:
             c += ["-machine", self.machine]
         for i, d in enumerate(self.disks):
@@ -468,7 +480,7 @@ class QemuVM:
             if kind == "string":
                 c += ["-fw_cfg", f"name={name},string={val}"]
             else:
-                c += ["-fw_cfg", f"name={name},file={val}"]
+                c += ["-fw_cfg", f"name={name},file={_qemu_value(val)}"]
         if self.daemonize:
             c += ["-daemonize"]
         if self.pidfile:
@@ -890,7 +902,7 @@ def _stop_foreground(machine):
 
 
 def _transfer_args(directory):
-    path = os.path.join(directory, 'transfer.sock').replace(',', ',,')
+    path = _qemu_value(os.path.join(directory, 'transfer.sock'))
     return ['-device', 'virtio-serial-pci',
             '-chardev', f'socket,id=transfer,path={path},server=on,wait=off',
             '-device', 'virtserialport,chardev=transfer,name=vmkit.transfer']
@@ -950,6 +962,9 @@ def _check_share(helper):
 
 def _start_shares(machine, directory, mounts, stack):
     sources = _virtiofs_sources(mounts)
+    work = os.path.realpath(directory, strict=True)
+    if any(os.path.commonpath((host, work)) == host for host, _ in sources):
+        raise ValueError('VirtioFS source includes VM work directory; choose a different TMPDIR or --dir')
     binary = shutil.which('virtiofsd') or shutil.which('/usr/libexec/virtiofsd')
     if not binary:
         raise FileNotFoundError('virtiofsd missing from PATH and /usr/libexec/virtiofsd')
@@ -959,8 +974,6 @@ def _start_shares(machine, directory, mounts, stack):
     for i, (host, target) in enumerate(sources):
         if machine._run_signals:
             machine._run_signals.check()
-        if os.path.commonpath((host, directory)) == host:
-            raise ValueError('VirtioFS source includes VM work directory; choose a different TMPDIR')
         tag = f'fs{i}'
         sock = os.path.join(directory, tag + '.sock')
         log = os.path.join(directory, tag + '.log')
@@ -982,7 +995,7 @@ def _start_shares(machine, directory, mounts, stack):
                 raise Timeout(f'virtiofsd socket timeout; see {log}')
             time.sleep(0.05)
         _check_share(helper)
-        machine.extra += ['-chardev', f'socket,id={tag},path={sock}',
+        machine.extra += ['-chardev', f'socket,id={tag},path={_qemu_value(sock)}',
                           '-device', f'vhost-user-fs-pci,chardev={tag},tag={tag}']
 
 
@@ -2173,6 +2186,11 @@ def _show_instances(directory, as_json):
     return 0
 
 
+def _check_instance_directory(directory):
+    if os.path.realpath(directory) != os.path.abspath(directory):
+        raise ValueError('instance directory cannot contain a symlink')
+
+
 class _Instance:
     def __init__(self, name, directory):
         self.name = name
@@ -2257,6 +2275,7 @@ class _Instance:
         os.unlink(self.state)
 
     def up(self, image, signals=None, mounts=()):
+        _check_instance_directory(self.directory)
         spec = load_image(image)
         if spec['transport'] != 'serial':
             raise ValueError('up requires a serial image')
@@ -2481,6 +2500,7 @@ class _Instance:
                 sys.stdout.write(decoder.decode(b'', final=True))
 
     def reboot(self, timeout):
+        _check_instance_directory(self.directory)
         deadline = time.monotonic() + timeout
 
         def remaining():
@@ -2574,6 +2594,7 @@ def _cp_pair(src, dst, parser):
 
 @contextmanager
 def _attached_guest(name, directory):
+    _check_instance_directory(directory)
     con = Console(os.path.join(directory, name + '.sock'))
     try:
         con.connect(10)
@@ -2815,8 +2836,7 @@ def _cli() -> int:
         if ns.cmd == 'logs' and (not _valid_instance(ns.name) or ns.tail is not None and ns.tail < 0):
             logs.error('expected a valid instance name and non-negative tail count')
         try:
-            if os.path.realpath(ns.dir) != os.path.abspath(ns.dir):
-                raise ValueError('instance directory cannot contain a symlink')
+            _check_instance_directory(ns.dir)
             if ns.cmd == 'gc':
                 return _gc_instances(ns.dir, ns.apply, ns.json)
             if ns.cmd == 'ps':

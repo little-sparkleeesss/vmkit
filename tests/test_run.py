@@ -178,6 +178,24 @@ class RunTests(unittest.TestCase):
         self.src = self.root / 'inputs'
         self.src.mkdir()
 
+    def test_share_preflight_checks_all_sources(self):
+        self.setup_shares()
+        other = self.root / 'other'
+        other.mkdir()
+        work = self.src / 'work'
+        work.mkdir()
+        alias = self.root / 'alias'
+        alias.symlink_to(work)
+        with self.assertRaisesRegex(ValueError, 'work directory'):
+            vmkit._start_shares(None, alias, [(other, '/a'), (self.src, '/b')], None)
+        self.popen.assert_not_called()
+
+    def test_comma_values(self):
+        cmd = vmkit.QemuVM('v', serial_sock='a,b', disks=['c,d'])._cmd()
+        self.assertIn('file=c,,d,if=virtio,format=raw,index=0', cmd)
+        self.assertIn('socket,id=vmkit_uart,path=a,,b,server=on,wait=off', cmd)
+        self.assertIn('chardev:vmkit_uart', cmd)
+
     def test_readonly_mounts(self):
         self.setup_shares()
         self.which.side_effect = [None, '/usr/libexec/virtiofsd']

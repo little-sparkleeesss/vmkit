@@ -331,6 +331,13 @@ class InstanceTests(unittest.TestCase):
         self.spawn.assert_not_called()
         self.stop.assert_not_called()
 
+    def test_up_rejects_alias_before_creation(self):
+        alias = self.directory / 'alias'
+        alias.symlink_to(self.directory)
+        with self.assertRaises(ValueError):
+            vmkit._Instance('dev', alias / 'nested').up('alpine')
+        self.assertFalse((self.directory / 'nested').exists())
+
     def test_retry(self):
         self.assertEqual(self.cli('up'), 0)
         self.stop.side_effect = RuntimeError('stale PID')
