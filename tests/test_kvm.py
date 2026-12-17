@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -49,6 +50,30 @@ class KVMTests(unittest.TestCase):
             self.fail(f"VM resources remain; inspect {self.root}")
         shutil.rmtree(self.root)
 
+    def load_vmkit(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            import vmkit
+        finally:
+            sys.path.pop(0)
+        return vmkit
+
+    def assert_no_network(self, guest):
+        self.assertEqual(guest.run("echo /sys/class/net/*", check=True).stdout.split(), ["/sys/class/net/lo"])
+
+    def assert_roundtrip(self, guest, src, remote, dst, *, expected_mode=None):
+        guest.put(src, remote)
+        guest.get(remote, dst)
+        self.assertEqual(dst.stat().st_size, src.stat().st_size)
+        self.assertEqual(sha256(dst), sha256(src))
+        self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
+        if expected_mode is not None:
+            quoted = shlex.quote(remote)
+            result = guest.run(f'stat -c %a {quoted}; sha256sum < {quoted}', check=True)
+            mode, digest = result.stdout.splitlines()
+            self.assertEqual(mode.strip(), expected_mode)
+            self.assertEqual(digest.split()[0], sha256(src))
+
     def test_named_instance(self):
         def cli(action, *args):
             args = list(args)
@@ -66,8 +91,12 @@ class KVMTests(unittest.TestCase):
             self.assertEqual({k: details[k] for k in rows[0]}, rows[0])
             self.assertTrue(Path(details['socket']).is_socket())
             self.assertTrue(Path(details['disk']).is_file())
+            sockets = list(self.root.rglob('*.sock'))
+            self.assertGreaterEqual(len(sockets), 2, sockets)
+            self.assertIn(Path(details['socket']).resolve(), [path.resolve() for path in sockets])
             for path in details['logs'].values():
                 self.assertTrue(Path(path).is_file())
+            self.assertEqual(cli('exec', 'dev', '--', 'sh', '-c', 'echo /sys/class/net/*').strip(), b'/sys/class/net/lo')
             full = cli('logs', 'dev')
             self.assertTrue(full)
             # Unix tail counts LF only. Serial redrawing can contain bare CR.
@@ -79,6 +108,12 @@ class KVMTests(unittest.TestCase):
             before = cli('exec', 'dev', '--', 'cat', boot).strip()
             self.assertTrue(before)
             disk = Path(details['disk']).stat()
+            before_file = self.root / 'vmkit-before'
+            before_file.write_bytes(b'before reboot\x00\xff')
+            before_download = self.root / 'vmkit-before-before'
+            cli('cp', str(before_file), 'dev:/root/vmkit-before')
+            cli('cp', 'dev:/root/vmkit-before', str(before_download))
+            self.assertEqual(before_download.read_bytes(), before_file.read_bytes())
             cli('exec', 'dev', '--', 'sh', '-c', 'printf ok > /root/vmkit-reboot')
             cli('reboot', 'dev', '--timeout', '60')
             after = json.loads(cli('inspect', 'dev', '--json'))
@@ -87,9 +122,22 @@ class KVMTests(unittest.TestCase):
             self.assertTrue(os.path.samestat(disk, Path(after['disk']).stat()))
             self.assertNotEqual(before, cli('exec', 'dev', '--', 'cat', boot).strip())
             self.assertEqual(cli('exec', 'dev', '--', 'cat', '/root/vmkit-reboot'), b'ok')
+            after_before = self.root / 'vmkit-before-after'
+            cli('cp', 'dev:/root/vmkit-before', str(after_before))
+            self.assertEqual(after_before.read_bytes(), before_file.read_bytes())
+            after_file = self.root / 'vmkit-after'
+            after_file.write_bytes(os.urandom(65537))
+            after_file.chmod(0o751)
+            cli('cp', str(after_file), 'dev:/root/vmkit-after')
+            after_download = self.root / 'vmkit-after-download'
+            cli('cp', 'dev:/root/vmkit-after', str(after_download))
+            self.assertEqual(after_download.read_bytes(), after_file.read_bytes())
+            self.assertEqual(cli('exec', 'dev', '--', 'stat', '-c', '%a', '/root/vmkit-after').strip(), b'711')
         finally:
             cli('down', 'dev')
         self.assertEqual(json.loads(cli('ps', '--json')), [])
+        self.assertFalse(list(self.root.rglob('*.sock')))
+        self.assertFalse(list(self.root.rglob('*.qcow2')))
 
     def cli(self, tmpdir, *args, cancel=None):
         tmpdir.mkdir()
@@ -133,11 +181,7 @@ class KVMTests(unittest.TestCase):
         return proc.returncode, report
 
     def test_lab_isolation(self):
-        sys.path.insert(0, str(ROOT))
-        try:
-            import vmkit
-        finally:
-            sys.path.pop(0)
+        vmkit = self.load_vmkit()
 
         def address(node, index, ip):
             dev = f'eth{index}'
@@ -178,11 +222,7 @@ class KVMTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('VMKIT_TEST_VIRTIOFS') == '1', 'opt in to rootless VirtioFS')
     def test_virtiofs(self):
-        sys.path.insert(0, str(ROOT))
-        try:
-            import vmkit
-        finally:
-            sys.path.pop(0)
+        vmkit = self.load_vmkit()
         inputs, tools = self.root / 'inputs', self.root / 'tools'
         inputs.mkdir()
         tools.mkdir()
@@ -233,11 +273,7 @@ class KVMTests(unittest.TestCase):
         self.assertFalse(list(logs.rglob('*.pid')))
         self.assertFalse(list(logs.rglob('*.sock')))
 
-        sys.path.insert(0, str(ROOT))
-        try:
-            import vmkit
-        finally:
-            sys.path.pop(0)
+        vmkit = self.load_vmkit()
         with vmkit.lab() as lab:
             node = lab.add('client', image='alpine', networks=['lan'], mounts=[(shared, '/work')])
             lab.start()
@@ -260,10 +296,57 @@ class KVMTests(unittest.TestCase):
                               'stat -c %a "$1"; sha256sum <"$1"', 'sh', dest)
         self.assertEqual(rc, 0, report)
         self.assertEqual(report['stdout'].split(), ['711', sha256(src), '-'])
-        rc, report = self.cli(self.root / 'bad', '--cp', str(src), 'alpine:/missing/data',
+
+    def test_large_bidirectional_transfer(self):
+        vmkit = self.load_vmkit()
+        src = self.root / 'large'
+        dst = self.root / 'large.out'
+        payload = os.urandom(8 * 1024 * 1024 + 1)
+        src.write_bytes(payload)
+        src.chmod(0o751)
+        with vmkit.vm('alpine') as guest:
+            sockets = list(Path(guest.console.sock_path).parent.rglob('*.sock'))
+            self.assertGreaterEqual(len(sockets), 2, sockets)
+            self.assert_no_network(guest)
+            self.assert_roundtrip(guest, src, "/tmp/a' b", dst, expected_mode='711')
+        self.assertEqual(dst.read_bytes(), payload)
+
+    def test_consecutive_transfers(self):
+        vmkit = self.load_vmkit()
+        payloads = [b'', b'hello\x00world', os.urandom(65537), b'']
+        with vmkit.vm('alpine') as guest:
+            for i, data in enumerate(payloads):
+                src = self.root / f'in-{i}'
+                src.write_bytes(data)
+                guest.put(src, f'/tmp/seq-{i}')
+            for i, data in enumerate(payloads):
+                dst = self.root / f'out-{i}'
+                guest.get(f'/tmp/seq-{i}', dst)
+                self.assertEqual(dst.read_bytes(), data)
+            for i, data in enumerate((b'first', b'', b'third')):
+                src = self.root / f'reuse-{i}'
+                src.write_bytes(data)
+                guest.put(src, '/tmp/reused')
+                dst = self.root / f'reused-out-{i}'
+                guest.get('/tmp/reused', dst)
+                self.assertEqual(dst.read_bytes(), data)
+
+    def test_transfer_failure_preserves_logs(self):
+        src = self.root / 'binary'
+        src.write_bytes(os.urandom(65537))
+        rc, report = self.cli(self.root / 'upload-failure',
+                              '--cp', str(src), 'alpine:/missing/data',
                               '--', 'printf', 'unexpected')
         self.assertEqual((rc, report['phase'], report['returncode']), (125, 'upload', None))
-        self.assertFalse(list(self.root.rglob('uploads.raw')))
+        self.assertEqual((report['error']['code'], report['stdout'], report['collected']),
+                         ('infrastructure', '', []))
+        rc, report = self.cli(self.root / 'collect-failure',
+                              '--cp', 'alpine:/missing/file', str(self.root / 'collect-out'),
+                              '--', 'true')
+        self.assertEqual((rc, report['phase'], report['returncode']), (125, 'collect', 0))
+        self.assertEqual((report['error']['code'], report['stdout'], report['collected']),
+                         ('infrastructure', '', []))
+        self.assertFalse((self.root / 'collect-out').exists())
 
     def test_parallel_binary_roundtrips(self):
         def roundtrip(status):
