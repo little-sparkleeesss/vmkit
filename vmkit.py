@@ -14,7 +14,7 @@
 from __future__ import annotations
 import base64, fcntl, json, math, stat, uuid
 from contextlib import contextmanager, ExitStack
-import errno, os, re, select, socket, subprocess, time, signal, shutil, shlex, tempfile, urllib.parse, sys, hashlib
+import errno, os, re, select, socket, subprocess, time, signal, shutil, shlex, tempfile, urllib.parse, sys, hashlib, tarfile
 from datetime import datetime, timezone
 
 # ---- .env 加载(机器/敏感配置;不覆盖已 export 的环境变量)----
@@ -687,47 +687,320 @@ def login_alpine(con: Console, boot_timeout: float = 120.0, *, wake: bool = True
 
 
 # ===================== 一次性串口 VM =====================
-@contextmanager
-def _new_artifact(local):
-    """逐级打开真实目录, 在同目录校验完成后原子发布, 不替换任何已有路径."""
-    parent, name = os.path.split(os.fspath(local))
-    if name in ("", ".", ".."):
-        raise ValueError("expected a new local file path")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open("/" if os.path.isabs(parent) else ".", flags)
+def _local_path(local):
     try:
-        for part in parent.split("/"):
-            if part not in ("", "."):
-                child = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = child
-        try:
-            os.stat(name, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise FileExistsError(f"refusing to overwrite {local}")
-        tmp = f".vmkit-{uuid.uuid4().hex}.part"
-        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
-        try:
-            with os.fdopen(out, "wb") as f:
-                yield f
-            os.link(tmp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-        finally:
-            os.unlink(tmp, dir_fd=fd)
-    finally:
+        path = os.fspath(local)
+    except TypeError:
+        raise ValueError('expected a local path') from None
+    if not isinstance(path, str) or not path or '\0' in path:
+        raise ValueError('expected a non-empty local path')
+    if path != '/':
+        path = path.rstrip('/') or '/'
+    return path
+
+
+def _check_local_source(local):
+    path = _local_path(local)
+    if not os.path.lexists(path):
+        raise ValueError(f'local source not found: {path}')
+    return path
+
+
+def _open_directory_nofollow(path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open('/' if os.path.isabs(path) else '.', flags)
+    try:
+        for part in path.split('/'):
+            if part in ('', '.'):
+                continue
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
         os.close(fd)
+        raise
 
 
-def _check_upload(st):
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 512 * 1024**2:
-        raise ValueError('expected a regular file <= 512 MiB')
+def _check_local_target(local):
+    path = _local_path(local)
+    if os.path.basename(path) in ('', '.', '..'):
+        raise ValueError('expected a local file or directory path')
+    parent = os.path.dirname(path) or '.'
+    os.close(_open_directory_nofollow(parent))
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f'refusing to overwrite symlink: {path}')
+    return path
 
 
 def _check_transfer(remote, timeout):
     _positive_timeout(timeout)
-    if not remote.startswith('/') or remote.endswith('/') or '\0' in remote:
-        raise ValueError('expected an absolute guest file path')
+    if (not isinstance(remote, str) or not remote.startswith('/') or remote.endswith('/')
+            or '\0' in remote or remote.rsplit('/', 1)[-1] in ('', '.', '..')):
+        raise ValueError('expected an absolute guest path')
+
+
+def _map_archive_member(name, base):
+    """Strip the archive's top-level name and map it to the local target basename."""
+    if not isinstance(name, str) or '\0' in name or name.startswith('/'):
+        raise ValueError(f'unsafe archive member path: {name!r}')
+    raw = name.split('/')
+    if any(part == '..' for part in raw):
+        raise ValueError(f'unsafe archive member path: {name!r}')
+    parts = [part for part in raw if part not in ('', '.')]
+    if not parts:
+        raise ValueError(f'unsafe archive member path: {name!r}')
+    mapped = '/'.join((base, *parts[1:]))
+    if (os.path.normpath(mapped) != mapped or os.path.isabs(mapped)
+            or mapped in ('.', '..') or mapped.startswith('../')):
+        raise ValueError(f'unsafe archive member path: {name!r}')
+    return mapped
+
+
+def _validate_archive_member(member, base):
+    if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+        raise ValueError(f'unsupported archive member type: {member.name!r}')
+    mapped = _map_archive_member(member.name, base)
+    if member.islnk():
+        member.linkname = _map_archive_member(member.linkname, base)
+        if not (member.linkname == base or member.linkname.startswith(base + '/')):
+            raise ValueError(f'unsafe archive hardlink target: {member.linkname!r}')
+    elif member.issym():
+        target = member.linkname
+        if not isinstance(target, str) or not target or '\0' in target or target.startswith('/'):
+            raise ValueError(f'unsafe archive symlink target: {target!r}')
+        link_dir = mapped.rsplit('/', 1)[0] if '/' in mapped else ''
+        resolved = os.path.normpath(os.path.join(link_dir or '.', target))
+        if os.path.isabs(resolved) or resolved in ('.', '..') or resolved.startswith('../'):
+            raise ValueError(f'unsafe archive symlink target: {target!r}')
+        if '/' in mapped and not (resolved == base or resolved.startswith(base + '/')):
+            raise ValueError(f'unsafe archive symlink target: {target!r}')
+    member.name = mapped
+
+
+def _tar_extract(tar, member, parent, set_attrs):
+    try:
+        tar.extract(member, path=parent, set_attrs=set_attrs, filter='tar')
+    except TypeError as error:
+        if 'filter' not in str(error):
+            raise
+        tar.extract(member, path=parent, set_attrs=set_attrs)
+
+
+def _merge_directory(source, destination):
+    with os.scandir(source) as entries:
+        for entry in entries:
+            src = entry.path
+            dst = os.path.join(destination, entry.name)
+            src_is_dir = entry.is_dir(follow_symlinks=False)
+            try:
+                st = os.lstat(dst)
+            except FileNotFoundError:
+                os.replace(src, dst)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                os.unlink(dst)
+                os.replace(src, dst)
+            elif stat.S_ISDIR(st.st_mode):
+                if not src_is_dir:
+                    raise IsADirectoryError(dst)
+                _merge_directory(src, dst)
+            else:
+                if src_is_dir:
+                    raise NotADirectoryError(dst)
+                os.replace(src, dst)
+
+
+def _commit_extracted(source, destination):
+    try:
+        st = os.lstat(destination)
+    except FileNotFoundError:
+        os.replace(source, destination)
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f'refusing to overwrite symlink: {destination}')
+    if stat.S_ISDIR(st.st_mode):
+        if not stat.S_ISDIR(os.lstat(source).st_mode):
+            raise IsADirectoryError(destination)
+        _merge_directory(source, destination)
+    else:
+        if stat.S_ISDIR(os.lstat(source).st_mode):
+            raise NotADirectoryError(destination)
+        os.replace(source, destination)
+
+
+def _remove_tree(path):
+    for root, dirs, _ in os.walk(path):
+        if not os.path.islink(root):
+            try:
+                os.chmod(root, 0o700)
+            except OSError:
+                pass
+        for name in dirs:
+            child = os.path.join(root, name)
+            if not os.path.islink(child):
+                try:
+                    os.chmod(child, 0o700)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+class _TransferSession:
+    def __init__(self, con, token, upload, remaining):
+        self.con = con
+        self.data = None
+        self.upload = upload
+        self.remaining = remaining
+        self.marker = re.compile(token.encode() + rb':(?:ready|end:(\d+))\r?\n')
+        self.ready = False
+        self.end_rc = None
+        self.write_done = False
+        self.data_eof = False
+
+    def _error(self, rc):
+        if rc == 42:
+            return RuntimeError('missing vmkit.transfer port; check CONFIG_VIRTIO_CONSOLE and virtio_console')
+        if rc == 137:
+            return Timeout('guest transfer watchdog expired')
+        return RuntimeError(f'guest file transfer failed (rc={rc}); check path, permissions and tar')
+
+    def _handle_marker(self, match):
+        if match.group(1) is None:
+            if self.ready or self.end_rc is not None:
+                raise RuntimeError('invalid transfer header')
+            self.ready = True
+            return
+        rc = int(match.group(1))
+        if self.end_rc is not None:
+            raise RuntimeError('invalid transfer header')
+        self.end_rc = rc
+        if rc != 0:
+            raise self._error(rc)
+        if not self.ready:
+            raise RuntimeError('invalid transfer header')
+        if self.upload and not self.write_done:
+            raise RuntimeError('guest file transfer failed: upload ended before data stream finished')
+
+    def _process_markers(self):
+        while True:
+            match = self.marker.search(bytes(self.con.buf))
+            if not match:
+                break
+            del self.con.buf[:match.end()]
+            self._handle_marker(match)
+        if len(self.con.buf) > 65536:
+            raise RuntimeError('excessive transfer control output')
+
+    def _drain_control(self):
+        if not self.con._drain(0.1, first_chunk=True):
+            raise RuntimeError('control serial disconnected')
+        self._process_markers()
+
+    def wait_ready(self):
+        while not self.ready:
+            self._process_markers()
+            if self.ready:
+                return
+            timeout = min(self.remaining(), 0.25)
+            readable, _, _ = select.select([self.con.s], [], [], timeout)
+            if self.con.s in readable:
+                self._drain_control()
+
+    def write_all(self, data):
+        view = memoryview(data)
+        while view:
+            self._process_markers()
+            if self.end_rc is not None:
+                raise RuntimeError('guest file transfer failed: upload ended before data stream finished')
+            timeout = min(self.remaining(), 0.25)
+            readable, writable, _ = select.select([self.con.s], [self.data], [], timeout)
+            if self.con.s in readable:
+                self._drain_control()
+            if view and self.data in writable:
+                try:
+                    count = self.data.send(view[:65536])
+                except BlockingIOError:
+                    continue
+                except OSError as error:
+                    raise RuntimeError('transfer port disconnected') from error
+                if not count:
+                    raise RuntimeError('transfer port disconnected')
+                view = view[count:]
+
+    def finish_upload(self):
+        try:
+            self.data.shutdown(socket.SHUT_WR)
+        except OSError as error:
+            raise RuntimeError('transfer port disconnected') from error
+        self.write_done = True
+        self._process_markers()
+
+    def wait_end(self):
+        while self.end_rc is None:
+            self._process_markers()
+            if self.end_rc is not None:
+                break
+            if self.con._eof:
+                raise RuntimeError('control serial disconnected')
+            timeout = min(self.remaining(), 0.25)
+            readable, _, _ = select.select([self.con.s], [], [], timeout)
+            if self.con.s in readable:
+                self._drain_control()
+        if self.end_rc != 0:
+            raise self._error(self.end_rc)
+        if not self.ready:
+            raise RuntimeError('invalid transfer header')
+
+    def read_data(self, size):
+        if size <= 0 or self.data_eof:
+            return b''
+        while True:
+            self._process_markers()
+            timeout = min(self.remaining(), 0.25)
+            readable, _, _ = select.select([self.con.s, self.data], [], [], timeout)
+            if self.con.s in readable:
+                self._drain_control()
+            if self.data in readable:
+                try:
+                    chunk = self.data.recv(min(size, 65536))
+                except BlockingIOError:
+                    continue
+                except OSError as error:
+                    raise RuntimeError('transfer port disconnected') from error
+                if not chunk:
+                    self.data_eof = True
+                    return b''
+                return chunk
+
+
+class _TransferWriter:
+    def __init__(self, session):
+        self.session = session
+
+    def write(self, data):
+        self.session.write_all(data)
+        return len(data)
+
+
+class _TransferReader:
+    def __init__(self, session):
+        self.session = session
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            chunks = []
+            while chunk := self.session.read_data(65536):
+                chunks.append(chunk)
+            return b''.join(chunks)
+        if size == 0:
+            return b''
+        return self.session.read_data(size)
 
 
 class Guest:
@@ -742,28 +1015,30 @@ class Guest:
         self.collect_failed = False
 
     def get(self, remote: str, local, timeout: float = 900):
-        """Publish a new local file only after verifying the guest's digest."""
+        """把 guest 路径(文件/目录/符号链接)作为 tar 流取回到本地精确路径, 覆盖已有目标."""
         try:
             _check_transfer(remote, timeout)
-            with _new_artifact(local) as out:
-                self._transfer(remote, out, False, timeout)
+            local = _check_local_target(local)
+            self._transfer(remote, local, False, timeout)
         except BaseException:
             self.failed = self.collect_failed = True
             raise
 
     def put(self, local, remote: str, timeout: float = 900):
+        """把本地路径(文件/目录/符号链接)作为 tar 流上传到 guest 精确路径, 覆盖/合并已有目标."""
         try:
             _check_transfer(remote, timeout)
-            if not os.path.isfile(local):
-                raise ValueError(f'not a regular file: {local}')
-            with open(local, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as src:
-                _check_upload(os.fstat(src.fileno()))
-                self._transfer(remote, src, True, timeout)
+            local = _check_local_source(local)
+            self._transfer(remote, local, True, timeout)
         except BaseException:
             self.failed = self.upload_failed = True
             raise
 
-    def _transfer(self, remote, file, upload, timeout):
+    def _transfer(self, remote, local, upload, timeout):
+        if upload:
+            local = _check_local_source(local)
+        else:
+            local = _check_local_target(local)
         deadline = time.monotonic() + timeout
         token = uuid.uuid4().hex
         con = self.console
@@ -793,41 +1068,25 @@ class Guest:
             'port=/dev/${dev##*/}; break; fi; done; '
             'test -c "${port:-}" || exit 42; '
         )
-        digest = hashlib.sha256()
         if upload:
-            st = os.fstat(file.fileno())
-            size = st.st_size
-            while chunk := file.read(65536):
-                remaining()
-                digest.update(chunk)
-                if file.tell() > size:
-                    raise ValueError('upload source changed')
-            file.seek(0)
             script += (
-                'test ! -d "$path"; tmp=$(mktemp "${path}.XXXXXX"); '
-                'trap \'rm -f "$tmp"\' EXIT; '
-                'exec 3<"$port"; printf "%s:ready\\n" "$tag"; '
-                f'head -c {size} <&3 >"$tmp"; test "$(stat -c%s "$tmp")" = {size}; '
-                f'sum=$(sha256sum <"$tmp"); test "${{sum%% *}}" = {digest.hexdigest()}; '
-                f'chmod {0o600 | (st.st_mode & 0o111):o} "$tmp"; mv -f "$tmp" "$path"'
+                'dir=${path%/*}; [ -n "$dir" ] || dir=/; '
+                'mkdir -p "$dir"; exec 3<"$port"; '
+                'printf "%s:ready\\n" "$tag"; '
+                'tar -xf - -C "$dir" <&3'
             )
         else:
             script += (
-                'test -f "$path"; test ! -L "$path"; n=$(stat -c%s "$path"); '
-                'test "$n" -le 268435456; sum=$(sha256sum <"$path"); '
-                'printf "%s:ready:%s:%s\\n" "$tag" "$n" "${sum%% *}"; '
-                'exec head -c "$n" "$path" >"$port"'
+                'dir=${path%/*}; [ -n "$dir" ] || dir=/; name=${path##*/}; '
+                'printf "%s:ready\\n" "$tag"; '
+                'exec tar cf - -C "$dir" "$name" >"$port"'
             )
         encoded = base64.b64encode(script.encode()).decode()
         line = (f'v=$(printf %s {encoded} | base64 -d) && timeout -s KILL {math.ceil(remaining())} sh -c "$v"; '
                 f"printf '\\n%s:end:%d\\n' {token} $?")
         if len(line) >= 4096:
             raise ValueError('guest path exceeds serial line limit')
-        marker = re.compile(token.encode() + rb':(?:ready(?::(\d{1,10}):([0-9a-f]{64}))?|end:(\d+))\r?\n')
-        done = False
-        ready = False
-        left = size if upload else 0
-        pending = b''
+        session = _TransferSession(con, token, upload, remaining)
 
         @contextmanager
         def transfer_session():
@@ -835,64 +1094,67 @@ class Guest:
                 data.settimeout(min(5, remaining()))
                 data.connect(path)
                 data.setblocking(False)
+                session.data = data
                 con.sendline(line)
                 try:
-                    yield data
+                    yield session
                 except BaseException:
                     # A blocked guest writer may not notice a closed host socket.
-                    if not done:
+                    if session.end_rc is None:
                         try:
                             con.send(b'\x03')
                         except OSError:
                             pass
                     raise
 
-        with transfer_session() as data:
-            while not done or left:
-                match = marker.search(bytes(con.buf))
-                if match:
-                    del con.buf[:match.end()]
-                    if match[3] is not None:
-                        done = True
-                        if match[3] == b'42':
-                            raise RuntimeError('missing vmkit.transfer port; check CONFIG_VIRTIO_CONSOLE and virtio_console')
-                        if match[3] == b'137':
-                            raise Timeout('guest transfer watchdog expired')
-                        if match[3] != b'0' or not ready or (upload and left):
-                            raise RuntimeError('guest file transfer failed; check path, permissions, size and SHA-256')
-                    else:
-                        if ready or upload != (match[1] is None):
-                            raise RuntimeError('invalid transfer header')
-                        ready = True
-                        if not upload:
-                            left, expected = int(match[1]), match[2]
-                            if left > 256 * 1024**2:
-                                raise ValueError('download exceeds 256 MiB')
-                    continue
-                if len(con.buf) > 65536:
-                    raise RuntimeError('excessive transfer control output')
-                readers, writers = [con.s], []
-                if ready and left:
-                    (writers if upload else readers).append(data)
-                r, w, _ = select.select(readers, writers, [], min(remaining(), 0.25))
-                if con.s in r and not con._drain(0.1, first_chunk=True):
-                    raise RuntimeError('control serial disconnected')
-                if data in w:
-                    pending = pending or file.read(min(left, 65536))
-                    if not pending:
-                        raise RuntimeError('upload source truncated')
-                    count = data.send(pending)
-                    pending = pending[count:]
-                    left -= count
-                if data in r:
-                    chunk = data.recv(min(left, 65536))
-                    if not chunk:
-                        raise RuntimeError('transfer port disconnected')
-                    file.write(chunk)
-                    digest.update(chunk)
-                    left -= len(chunk)
-            if not upload and digest.hexdigest().encode() != expected:
-                raise RuntimeError('download SHA-256 mismatch')
+        with transfer_session():
+            session.wait_ready()
+            if upload:
+                writer = _TransferWriter(session)
+                tar = tarfile.open(fileobj=writer, mode='w|', format=tarfile.GNU_FORMAT)
+                try:
+                    tar.add(local, arcname=remote.rsplit('/', 1)[-1])
+                    tar.close()
+                except BaseException:
+                    try:
+                        tar.close()
+                    except BaseException:
+                        pass
+                    raise
+                session.finish_upload()
+                session.wait_end()
+            else:
+                parent, base = os.path.split(local)
+                parent = parent or '.'
+                tar = None
+                work = tempfile.mkdtemp(prefix='.vmkit-', dir=parent)
+                try:
+                    tar = tarfile.open(fileobj=_TransferReader(session), mode='r|')
+                    directories = []
+                    for member in tar:
+                        _validate_archive_member(member, base)
+                        is_dir = member.isdir()
+                        _tar_extract(tar, member, work, not is_dir)
+                        if is_dir:
+                            directories.append(member)
+                    session.wait_end()
+                    source = os.path.join(work, base)
+                    if not os.path.lexists(source):
+                        raise RuntimeError('guest tar stream did not contain the requested path')
+                    _commit_extracted(source, os.path.join(parent, base))
+                    for member in sorted(directories, key=lambda m: m.name.count('/'), reverse=True):
+                        target = os.path.join(parent, member.name)
+                        if os.path.isdir(target) and not os.path.islink(target):
+                            _tar_extract(tar, member, parent, True)
+                except (tarfile.TarError, EOFError) as error:
+                    raise RuntimeError(f'invalid guest tar stream: {error}') from error
+                finally:
+                    if tar is not None:
+                        try:
+                            tar.close()
+                        except Exception:
+                            pass
+                    _remove_tree(work)
 
     def run(self, command, timeout: float = 30, check: bool = False):
         """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
@@ -2274,8 +2536,12 @@ def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False, *, ker
                   cleanup="not_needed", logs={}, collected=[])
     try:
         report['phase'] = 'upload'
-        for local, _ in copies:
-            _check_upload(os.stat(local))
+        for local, remote in copies:
+            _check_local_source(local)
+            _check_transfer(remote, 900)
+        for remote, local in collects:
+            _check_transfer(remote, 900)
+            _check_local_target(local)
         report['phase'] = 'image'
         with _RunSignals() as signals, vm(image, kernel=kernel, initrd=initrd, append=append,
                                          _report=report if as_json else None, _signals=signals,
@@ -2780,12 +3046,12 @@ class _Instance:
 def _cp_pair(src, dst, parser):
     # A colon before the first slash identifies the guest, as in scp.
     def endpoint(value):
-        if not value or value.endswith('/'):
-            parser.error('cp requires file paths')
+        if not value:
+            parser.error('cp requires file or directory paths')
         if ':' not in value.split('/', 1)[0]:
             return None, value
         name, _, path = value.partition(':')
-        if not _valid_instance(name) or not path.startswith('/'):
+        if not _valid_instance(name) or not path.startswith('/') or path.endswith('/'):
             parser.error('expected NAME:/absolute/guest/path')
         return name, path
 
@@ -2920,8 +3186,9 @@ def _cli() -> int:
     for parser in (up, down):
         parser.add_argument('--dir', default='logs', help='实例目录, 默认 logs')
 
-    cp = sub.add_parser('cp', help='通过 Virtio Serial 复制文件, 仅一端为 NAME:/PATH',
-                        description='上传: cp LOCAL NAME:/PATH; 下载: cp NAME:/PATH LOCAL')
+    cp = sub.add_parser('cp', help='通过 Virtio Serial 复制文件或目录, 仅一端为 NAME:/PATH',
+                        description='上传: cp LOCAL NAME:/PATH; 下载: cp NAME:/PATH LOCAL; '
+                                    '支持文件、目录和符号链接, 覆盖已有目标')
     cp.add_argument('--dir', default='logs', help='串口目录, 默认 logs')
     cp.add_argument('src')
     cp.add_argument('dst')

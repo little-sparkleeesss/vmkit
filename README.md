@@ -18,7 +18,7 @@ python3 vmkit.py run alpine -- uname -r
 |---|---|
 | 执行一次测试并销毁 VM | `run alpine --json -- uname -a` |
 | 多次执行命令 | `up alpine --name dev`、`exec dev -- COMMAND`、`down dev` |
-| 复制独立文件 | `cp ./app dev:/tmp/app` 或 `cp dev:/tmp/result ./result` |
+| 复制文件或目录 | `cp ./app dev:/tmp/app` 或 `cp dev:/tmp/result ./result` |
 | 反复读取构建目录 | `up alpine --name dev -v ./build:/work:ro` |
 | 查看实例和启动日志 | `ps --json`、`inspect dev --json`、`logs dev --tail 50` |
 
@@ -77,7 +77,9 @@ python3 vmkit.py run alpine \
     -- sh -c '/tmp/app > /tmp/result'
 ```
 
-文件传输统一用 `cp 源 目标`。只有一端写成 `名称:/绝对路径`，在前表示取回，在后表示上传。一次性 `run` 的名称就是镜像名，`--cp` 可重复，先上传，再执行命令，最后取回。含冒号的本地文件名请加 `./` 前缀。
+文件或目录传输统一用 `cp 源 目标`。只有一端写成 `名称:/绝对路径`，在前表示取回，在后表示上传；支持文件、目录和符号链接。一次性 `run` 的名称就是镜像名，`--cp` 可重复，先上传，再执行命令，最后取回。含冒号的本地文件名请加 `./` 前缀。
+
+两端都使用精确路径：上传时归档顶层名映射为目标 basename，必要时 `mkdir -p` 创建 guest 父目录；下载时解包到本地目标路径，覆盖已有目标（目录按 tar 语义合并）。本地路径末尾的 `/` 会被忽略；guest 路径须为绝对路径且不能以 `/` 结尾。
 
 对已经启动并进入 Alpine shell 的 VM，直接用实例名，不会新建或停止 VM。默认连接 `logs/<名称>.sock`，其他串口目录用 `--dir` 指定。同一串口一次只连接一个客户端。
 
@@ -87,19 +89,19 @@ python3 vmkit.py cp vm1:/tmp/result ./result
 python3 vmkit.py cp --dir runs/test1/logs vm1:/tmp/report ./report
 ```
 
-`cp`、`run --cp`、`Guest.put/get` 和 Lab 节点统一通过 Virtio Serial 双向传输二进制文件。`ttyS0` 只负责控制和日志。不依赖网络、SCP、共享目录或临时数据盘。旧的 `--upload-mode` 已移除。旧版运行中的实例没有数据端口，使用 `cp` 前请先保存需要的修改再重建实例。裸 `QemuVM` 和 `VMGroup` 不自动添加传输通道。
+`cp`、`run --cp`、`Guest.put/get` 和 Lab 节点统一通过 Virtio Serial 数据传输端口发送 tar 流。`ttyS0` 只负责控制、日志和握手标记。不依赖网络、SCP、共享目录或临时数据盘。旧的 `--upload-mode` 已移除。旧版运行中的实例没有数据端口，使用 `cp` 前请先保存需要的修改再重建实例。裸 `QemuVM` 和 `VMGroup` 不自动添加传输通道。
 
-仅复制文件时需要 Guest 支持 `CONFIG_VIRTIO_CONSOLE`，能在 `/sys/class/virtio-ports` 找到 `vmkit.transfer`，并提供 `timeout`、`head -c`、`stat`、`mktemp` 和 `sha256sum` 等常用工具。缺少驱动时仍能执行命令，但复制会明确失败，不自动切换协议。请勿并发操作同一控制台。中断后请确认控制台可用，再从头重试。
+仅复制时需要 Guest 支持 `CONFIG_VIRTIO_CONSOLE`，能在 `/sys/class/virtio-ports` 找到 `vmkit.transfer`，并提供 `tar`（Alpine busybox tar 即可）、`timeout`、`mkdir`、`sh` 和 `base64` 等常用工具。缺少驱动时仍能执行命令，但复制会明确失败，不自动切换协议。请勿并发操作同一控制台。中断后请确认控制台可用，再从头重试。
 
-上传普通文件每个最多 512 MiB，Guest 目标须为绝对路径，父目录须已存在。校验长度和 SHA-256 后才用同目录临时文件替换目标，权限为 `0600` 加源文件执行位。上传失败不执行测试命令。下载普通文件每个最多 256 MiB，宿主机目标必须是可信已有目录中的新文件，拒绝符号链接和覆盖。校验后以 `0600` 权限原子发布，文件系统须支持硬链接。Guest 内容仍须视为不可信。
+上传和下载不设大小上限，也不做校验和或原子发布；失败时目标可能留下部分文件。归档承载文件、目录、符号链接（及硬链接）、权限、uid/gid 和 mtime；Host 解包使用安全过滤并限制特殊权限位。上传由 Guest 的 `tar` 解包到目标父目录（必要时创建，覆盖/合并已有目标）。下载先解包到目标父目录旁的安全临时目录再替换或合并到本地目标：拒绝绝对路径、`..`、越界的符号链接/硬链接目标以及不支持的成员类型；要求本地父目录存在且路径上无符号链接，拒绝覆盖已有符号链接目标，合并已有目录时不跟随其中的符号链接。已有普通文件和目录会被覆盖或合并。拷贝期间修改源文件属于未定义行为。仍请只在可信测试镜像中使用，不要把它当作恶意 Guest 隔离机制。
 
-每个文件默认限时 900 秒。`run` 在命令完成后即使返回非零也依次收集，命令超时或断线时不收集。首个收集失败时停止并返回 125（超时 124），已发布的文件不回滚。
+每个文件默认限时 900 秒。`run` 在命令完成后即使返回非零也依次收集，命令超时或断线时不收集。首个收集失败时停止并返回 125（超时 124），已取得的文件不回滚，失败可能留下部分文件。
 
 `--` 后按参数原样传递，管道等 shell 语法请显式使用 `sh -c`。`--timeout` 只限制命令执行，默认 30 秒。stdout 只输出命令的串口文本（合并 guest stdout 和 stderr）。退出码跟随 guest，vmkit 超时返回 124、运行环境错误返回 125，guest 也可能返回相同的值。失败时 stderr 提示阶段和保留的日志目录。成功后删除临时目录，无法确认 QEMU 退出时保留覆盖盘。串口日志可能含命令和输出，请按敏感数据处理。
 
 `run` 在命令和收集完成后、`up` 在实例就绪后提交结果。提交前收到 SIGINT 或 SIGTERM 会取消操作并尝试清理，提交后收到的信号不会再把结果改为取消。清理失败或提交前检查发现 QEMU、共享进程异常退出，仍按运行环境错误处理并保留日志。
 
-`python3 vmkit.py run alpine --json -- uname -r` 在参数解析成功后只向 stdout 输出一个 JSON 对象，进程退出码与文本模式相同。`ok` 表示命令和运行流程都成功。`phase` 为 `completed` 表示流程已完成，命令本身仍可能失败。`returncode` 和 `stdout` 是 guest 结果，未取得结果时分别为 `null` 和空字符串。`error` 为 `null` 时，即使返回码是 124 或 125 也来自 guest。vmkit 失败时 `error.code` 为 `timeout`、`cancelled` 或 `infrastructure`，`error.message` 和 `phase` 说明原因及阶段。`cleanup` 为 `not_needed`、`completed` 或 `failed`，`logs` 列出保留的日志文件，`collected` 列出已发布的宿主机路径。收集或清理失败不会丢弃此前取得的 guest 结果。
+`python3 vmkit.py run alpine --json -- uname -r` 在参数解析成功后只向 stdout 输出一个 JSON 对象，进程退出码与文本模式相同。`ok` 表示命令和运行流程都成功。`phase` 为 `completed` 表示流程已完成，命令本身仍可能失败。`returncode` 和 `stdout` 是 guest 结果，未取得结果时分别为 `null` 和空字符串。`error` 为 `null` 时，即使返回码是 124 或 125 也来自 guest。vmkit 失败时 `error.code` 为 `timeout`、`cancelled` 或 `infrastructure`，`error.message` 和 `phase` 说明原因及阶段。`cleanup` 为 `not_needed`、`completed` 或 `failed`，`logs` 列出保留的日志文件，`collected` 列出已取得的宿主机路径。收集或清理失败不会丢弃此前取得的 guest 结果。
 
 ```python
 import vmkit
@@ -380,7 +382,7 @@ VMKIT_TEST_IMAGE=alpine python3 tests/test_kvm.py -v
 VMKIT_TEST_IMAGE=alpine VMKIT_TEST_VIRTIOFS=1 python3 tests/test_kvm.py -v
 ```
 
-测试覆盖文件往返、并发隔离、实例重启、命令超时和取消清理。测试前后会比较基础镜像的 SHA-256，期间不要重建镜像。
+测试覆盖文件/目录/符号链接往返、并发隔离、实例重启、命令超时和取消清理。测试前后会比较基础镜像的 SHA-256，期间不要重建镜像。
 
 ### 启用提交前检查
 

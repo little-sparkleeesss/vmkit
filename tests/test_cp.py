@@ -47,6 +47,13 @@ class CopyTests(unittest.TestCase):
         self.guest.get.assert_called_once_with("/tmp/result", "out")
         self.guest.put.assert_not_called()
 
+    def test_local_trailing_slash_allowed(self):
+        self.assertEqual(self.cli("cp", "some dir/", "vm1:/tmp/dir"), 0)
+        self.guest.put.assert_called_once_with("some dir/", "/tmp/dir")
+        self.guest.reset_mock()
+        self.assertEqual(self.cli("cp", "vm1:/tmp/dir", "out/"), 0)
+        self.guest.get.assert_called_once_with("/tmp/dir", "out/")
+
     def test_close_on_error(self):
         self.guest.put.side_effect = RuntimeError("transfer failed")
         self.assertNotEqual(self.cli("cp", "local", "vm1:/tmp/x"), 0)
@@ -62,6 +69,7 @@ class CopyTests(unittest.TestCase):
     def test_invalid_pairs(self):
         for src, dst in [("local", "out"), ("alpine:/x", "other:/y"),
                          ("local", "alpine:relative"), ("alpine:relative", "out"),
+                         ("local", "alpine:/tmp/"), ("alpine:/tmp/", "out"),
                          ("local", "../vm1:/x"), ("../vm1:/x", "out")]:
             for args in [("cp", src, dst), ("run", "alpine", "--cp", src, dst, "--", "true")]:
                 with self.subTest(args=args):

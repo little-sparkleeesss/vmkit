@@ -307,17 +307,28 @@ class RunTests(unittest.TestCase):
             self.assertTrue(Path(value).is_file())
         self.assertFalse(list(self.root.rglob("*.sock")))
 
-    def test_upload_preflight_limit(self):
-        path = self.root / "input"
-        with path.open("wb") as f:
-            f.truncate(512 * 1024 * 1024 + 1)
+    def test_upload_preflight_missing_source(self):
+        path = self.root / "missing"
         rc, report = self.json_run("--cp", str(path), "demo:/tmp/in")
         self.assertEqual(rc, 125)
         self.assertEqual((report["phase"], report["returncode"], report["cleanup"]),
                          ("upload", None, "not_needed"))
-        self.assertIn("512", report["error"]["message"])
+        self.assertIn("local source not found", report["error"]["message"])
         self.popen.assert_not_called()
         self.overlay.assert_not_called()
+
+    def test_upload_preflight_accepts_large_and_symlink(self):
+        large = self.root / "large"
+        with large.open("wb") as f:
+            f.truncate(512 * 1024 * 1024 + 1)
+        link = self.root / "link"
+        link.symlink_to("missing")
+        with patch.object(vmkit.Guest, "put") as put, \
+                patch.object(vmkit.Guest, "run", return_value=Mock(returncode=0, stdout="ok")):
+            rc, report = self.json_run("--cp", str(large), "demo:/tmp/large",
+                                       "--cp", str(link), "demo:/tmp/link")
+        self.assertEqual(rc, 0, report)
+        self.assertEqual([c.args[0] for c in put.call_args_list], [str(large), str(link)])
 
     def test_custom_kernel_upload(self):
         kernel = self.root / "kernel"
@@ -386,71 +397,68 @@ class RunTests(unittest.TestCase):
 
     def test_put_transfer(self):
         remote = "/tmp/a' $name"
-        for i, (data, kwargs, timeout) in enumerate([
-                (bytes(range(256)) * 7, {"timeout": 12}, 12),
-                (b"", {}, 900)]):
-            path = self.root / f"input-{i}"
-            path.write_bytes(data)
-            path.chmod(0o751)
-            seen = {}
-            def record(remote_arg, f, upload, t):
-                seen.update(remote=remote_arg, file=f, upload=upload, timeout=t,
-                            data=f.read(), readable=f.readable(), closed=f.closed)
-            guest = self.make_guest()
-            with patch.object(guest, "_transfer", side_effect=record) as transfer:
-                guest.put(path, remote, **kwargs)
-            transfer.assert_called_once()
-            self.assertTrue(seen["file"].closed)
-            self.assertFalse(seen["closed"])
-            self.assertTrue(seen["readable"])
-            self.assertEqual((seen["remote"], seen["upload"], seen["timeout"]),
-                             (remote, True, timeout))
-            self.assertEqual(seen["data"], data)
-            self.assertFalse(guest.failed or guest.upload_failed or guest.collect_failed)
+        path = self.root / "input"
+        path.write_bytes(bytes(range(256)) * 7)
+        directory = self.root / "dir"
+        directory.mkdir()
+        link = self.root / "link"
+        link.symlink_to(path)
+        for local, kwargs, timeout in [(path, {"timeout": 12}, 12),
+                                       (directory, {}, 900), (link, {}, 900)]:
+            with self.subTest(local=local):
+                seen = {}
+                def record(remote_arg, local_arg, upload, t):
+                    seen.update(remote=remote_arg, local=local_arg, upload=upload, timeout=t)
+                guest = self.make_guest()
+                with patch.object(guest, "_transfer", side_effect=record) as transfer:
+                    guest.put(local, remote, **kwargs)
+                transfer.assert_called_once()
+                self.assertEqual((seen["remote"], seen["local"], seen["upload"], seen["timeout"]),
+                                 (remote, str(local), True, timeout))
+                self.assertFalse(guest.failed or guest.upload_failed or guest.collect_failed)
 
     def test_get_transfer(self):
         remote = "/tmp/name' $var"
-        for i, (data, kwargs, timeout) in enumerate([
-                (b"", {}, 900),
-                (bytes(range(256)) * 8, {"timeout": 13}, 13)]):
-            dst = self.root / f"out-{i}"
-            seen = {}
-            def record(remote_arg, f, upload, t):
-                seen.update(remote=remote_arg, file=f, upload=upload, timeout=t,
-                            writable=f.writable(), closed=f.closed,
-                            published=dst.exists(),
-                            pending=any(p.name.endswith(".part") for p in self.root.iterdir()))
-                f.write(data)
-            guest = self.make_guest()
-            with patch.object(guest, "_transfer", side_effect=record) as transfer:
-                guest.get(remote, dst, **kwargs)
-            transfer.assert_called_once()
-            self.assertTrue(seen["file"].closed)
-            self.assertFalse(seen["closed"])
-            self.assertTrue(seen["writable"])
-            self.assertFalse(seen["published"])
-            self.assertTrue(seen["pending"])
-            self.assertEqual((seen["remote"], seen["upload"], seen["timeout"]),
-                             (remote, False, timeout))
-            self.assertEqual(dst.read_bytes(), data)
-            self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
-            self.assertFalse(guest.failed or guest.upload_failed or guest.collect_failed)
+        dst = self.root / "out"
+        dst.write_bytes(b"existing")
+        for local, kwargs, timeout in [(dst, {}, 900), (str(dst) + '/', {"timeout": 13}, 13)]:
+            with self.subTest(local=local):
+                seen = {}
+                def record(remote_arg, local_arg, upload, t):
+                    seen.update(remote=remote_arg, local=local_arg, upload=upload, timeout=t)
+                guest = self.make_guest()
+                with patch.object(guest, "_transfer", side_effect=record) as transfer:
+                    guest.get(remote, local, **kwargs)
+                transfer.assert_called_once()
+                self.assertEqual((seen["remote"], seen["local"], seen["upload"], seen["timeout"]),
+                                 (remote, str(dst), False, timeout))
+                self.assertFalse(guest.failed or guest.upload_failed or guest.collect_failed)
 
     def test_transfer_validation(self):
         path = self.root / "input"
         path.write_bytes(b"data")
         directory = self.root / "dir"
         directory.mkdir()
+        link = self.root / "link"
+        link.symlink_to(path)
+        dangling = self.root / "dangling"
+        dangling.symlink_to(self.root / "missing-target")
+        existing = self.root / "existing"
+        existing.write_bytes(b"keep")
         guest = self.make_guest()
         invalid = [
             (guest.put, (path, "relative")),
             (guest.put, (path, "/tmp/")),
+            (guest.put, (path, "/tmp/.")),
             (guest.put, (path, "/tmp/with\0nul")),
             (guest.put, (self.root / "missing", "/tmp/out")),
-            (guest.put, (directory, "/tmp/out")),
             (guest.get, ("relative", self.root / "out")),
             (guest.get, ("/tmp/", self.root / "out")),
+            (guest.get, ("/tmp/..", self.root / "out")),
             (guest.get, ("/tmp/with\0nul", self.root / "out")),
+            (guest.get, ("/tmp/in", "")),
+            (guest.get, ("/tmp/in", self.root / "with\0nul")),
+            (guest.get, ("/tmp/in", self.root / "out" / "..")),
         ]
         for method, args in invalid:
             with self.subTest(method=method.__name__, args=args):
@@ -458,6 +466,13 @@ class RunTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         method(*args)
                     transfer.assert_not_called()
+        for method, args in ((guest.put, (directory, "/tmp/out")),
+                             (guest.put, (link, "/tmp/link")),
+                             (guest.put, (dangling, "/tmp/dangling")),
+                             (guest.get, ("/tmp/in", existing))):
+            with self.subTest(valid=args), patch.object(guest, "_transfer") as transfer:
+                method(*args)
+                transfer.assert_called_once()
         for timeout in (0, -1, float("inf"), float("nan")):
             for method, args in ((guest.put, (path, "/tmp/out")),
                                  (guest.get, ("/tmp/in", self.root / "out"))):
@@ -472,70 +487,40 @@ class RunTests(unittest.TestCase):
         path.write_bytes(b"payload")
         guest = self.make_guest()
         seen = {}
-        def fail(remote, f, upload, timeout):
-            seen.update(file=f, upload=upload)
+        def fail(remote_arg, local_arg, upload, timeout):
+            seen.update(local=local_arg, upload=upload)
             raise RuntimeError("transfer failed")
         with patch.object(guest, "_transfer", side_effect=fail):
             with self.assertRaisesRegex(RuntimeError, "transfer failed"):
                 guest.put(path, "/tmp/out")
-        self.assertTrue(seen["file"].closed)
-        self.assertTrue(seen["upload"])
+        self.assertEqual(seen, {"local": str(path), "upload": True})
         self.assertTrue(guest.upload_failed and guest.failed)
         self.assertFalse(guest.collect_failed)
 
         guest = self.make_guest()
         dst = self.root / "out"
         seen = {}
-        def partial(remote, f, upload, timeout):
-            seen.update(file=f, upload=upload)
-            f.write(b"partial")
+        def partial(remote_arg, local_arg, upload, timeout):
+            seen.update(local=local_arg, upload=upload)
+            Path(local_arg).write_bytes(b"partial")
             raise vmkit.Timeout("transfer timeout")
         with patch.object(guest, "_transfer", side_effect=partial):
             with self.assertRaises(vmkit.Timeout):
                 guest.get("/tmp/in", dst)
-        self.assertTrue(seen["file"].closed)
-        self.assertFalse(seen["upload"])
-        self.assertFalse(dst.exists())
-        self.assertFalse(any(p.name.endswith(".part") for p in self.root.iterdir()))
+        self.assertEqual(seen, {"local": str(dst), "upload": False})
+        self.assertEqual(dst.read_bytes(), b"partial")
         self.assertTrue(guest.collect_failed and guest.failed)
         self.assertFalse(guest.upload_failed)
 
-        existing = self.root / "existing"
-        existing.write_bytes(b"keep")
-        with patch.object(guest, "_transfer") as transfer:
-            with self.assertRaises((OSError, ValueError)):
-                guest.get("/tmp/in", existing)
-            transfer.assert_not_called()
-        self.assertEqual(existing.read_bytes(), b"keep")
-
-    def test_no_overwrite(self):
-        existing = self.root / "existing"
-        existing.write_bytes(b"keep")
-        link = self.root / "link"
-        link.symlink_to("missing")
-        directory = self.root / "dirlink"
-        directory.symlink_to(".")
-        for dst in (existing, link, directory / "new"):
-            with self.assertRaises(OSError), vmkit._new_artifact(dst):
-                self.fail("must not follow links or overwrite files")
-        raced = self.root / "raced"
-        with self.assertRaises(FileExistsError), vmkit._new_artifact(raced) as f:
-            f.write(b"discard")
-            raced.write_bytes(b"keep")
-        self.assertEqual(raced.read_bytes(), b"keep")
-        self.assertEqual(existing.read_bytes(), b"keep")
-        self.assertFalse(list(self.root.glob("*.part")))
-
-    def test_upload_size_limit(self):
+    def test_no_upload_size_limit(self):
         path = self.root / "large"
         with path.open("wb") as f:
             f.truncate(512 * 1024 * 1024 + 1)
         guest = self.make_guest()
         with patch.object(guest, "_transfer") as transfer:
-            with self.assertRaisesRegex(ValueError, r"512\s*MiB"):
-                guest.put(path, "/tmp/large")
-            transfer.assert_not_called()
-        self.assertTrue(guest.upload_failed and guest.failed)
+            guest.put(path, "/tmp/large")
+            transfer.assert_called_once_with("/tmp/large", str(path), True, 900)
+        self.assertFalse(guest.failed or guest.upload_failed or guest.collect_failed)
 
     def test_nonzero(self):
         self.rc = 127

@@ -66,7 +66,7 @@ class KVMTests(unittest.TestCase):
         guest.get(remote, dst)
         self.assertEqual(dst.stat().st_size, src.stat().st_size)
         self.assertEqual(sha256(dst), sha256(src))
-        self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(dst.stat().st_mode & 0o777, src.stat().st_mode & 0o777)
         if expected_mode is not None:
             quoted = shlex.quote(remote)
             result = guest.run(f'stat -c %a {quoted}; sha256sum < {quoted}', check=True)
@@ -166,7 +166,7 @@ vmkit._Instance('dev', sys.argv[1]).up('alpine')
             after_download = self.root / 'vmkit-after-download'
             cli('cp', 'dev:/root/vmkit-after', str(after_download))
             self.assertEqual(after_download.read_bytes(), after_file.read_bytes())
-            self.assertEqual(cli('exec', 'dev', '--', 'stat', '-c', '%a', '/root/vmkit-after').strip(), b'711')
+            self.assertEqual(cli('exec', 'dev', '--', 'stat', '-c', '%a', '/root/vmkit-after').strip(), b'751')
         finally:
             cli('down', 'dev')
         self.assertEqual(json.loads(cli('ps', '--json')), [])
@@ -356,7 +356,7 @@ vmkit._Instance('dev', sys.argv[1]).up('alpine')
                               'test -f /tmp/empty && test ! -s /tmp/empty || exit 1; '
                               'stat -c %a "$1"; sha256sum <"$1"', 'sh', dest)
         self.assertEqual(rc, 0, report)
-        self.assertEqual(report['stdout'].split(), ['711', sha256(src), '-'])
+        self.assertEqual(report['stdout'].split(), ['751', sha256(src), '-'])
 
     def test_large_bidirectional_transfer(self):
         vmkit = self.load_vmkit()
@@ -369,7 +369,7 @@ vmkit._Instance('dev', sys.argv[1]).up('alpine')
             sockets = list(Path(guest.console.sock_path).parent.rglob('*.sock'))
             self.assertGreaterEqual(len(sockets), 2, sockets)
             self.assert_no_network(guest)
-            self.assert_roundtrip(guest, src, "/tmp/a' b", dst, expected_mode='711')
+            self.assert_roundtrip(guest, src, "/tmp/a' b", dst, expected_mode='751')
         self.assertEqual(dst.read_bytes(), payload)
 
     def test_consecutive_transfers(self):
@@ -396,7 +396,7 @@ vmkit._Instance('dev', sys.argv[1]).up('alpine')
         src = self.root / 'binary'
         src.write_bytes(os.urandom(65537))
         rc, report = self.cli(self.root / 'upload-failure',
-                              '--cp', str(src), 'alpine:/missing/data',
+                              '--cp', str(src), 'alpine:/dev/null/data',
                               '--', 'printf', 'unexpected')
         self.assertEqual((rc, report['phase'], report['returncode']), (125, 'upload', None))
         self.assertEqual((report['error']['code'], report['stdout'], report['collected']),
