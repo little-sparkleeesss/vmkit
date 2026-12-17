@@ -4,6 +4,7 @@
 # 构建产物与缓存
 disks/
 logs/
+images/
 __pycache__/
 *.pyc
 
