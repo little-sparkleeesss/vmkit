@@ -196,6 +196,16 @@ class RunTests(unittest.TestCase):
         self.assertIn('socket,id=vmkit_uart,path=a,,b,server=on,wait=off', cmd)
         self.assertIn('chardev:vmkit_uart', cmd)
 
+    def test_dead_at_completion(self):
+        with self.assertRaisesRegex(RuntimeError, 'completion'), vmkit.vm('demo'):
+            self.proc.poll.return_value = 9
+        self.assertLogsOnly()
+
+    def test_signal_during_cleanup(self):
+        self.proc.terminate.side_effect = lambda: vmkit.signal.getsignal(vmkit.signal.SIGTERM)(15, None)
+        rc, report = self.json_run()
+        self.assertEqual((rc, report['ok'], report['cleanup']), (0, True, 'completed'))
+
     def test_readonly_mounts(self):
         self.setup_shares()
         self.which.side_effect = [None, '/usr/libexec/virtiofsd']

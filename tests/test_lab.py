@@ -90,6 +90,18 @@ class LabTests(unittest.TestCase):
         self.assertFalse(list(self.root.rglob('*.qcow2')))
         self.assertTrue(list(self.root.glob('vmkit-hub-*.log')))
 
+    def test_first_node_dies_while_second_boots(self):
+        def login(machine, con):
+            if machine.name == 'b':
+                self.procs[0].poll.return_value = 9
+        self.login.side_effect = login
+        with self.assertRaisesRegex(RuntimeError, 'a: lab completion'), vmkit.lab() as lab:
+            for name in ('a', 'b'):
+                lab.add(name, image='alpine')
+            lab.start()
+        self.procs[1].wait.assert_called_once()
+        self.assertEqual(len(list(self.root.glob('*/qemu.log'))), 2)
+
     def test_hub_failure(self):
         with self.assertRaisesRegex(RuntimeError, 'lab network'), vmkit.lab() as lab:
             node = lab.add('a', image='alpine', networks=['lan'])

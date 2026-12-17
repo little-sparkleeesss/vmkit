@@ -1057,6 +1057,8 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, mount
                 _mount_shares(guest, [target for _, _, target in machine._shares])
             phase = "command"
             yield guest
+            if not guest.failed:
+                _check_startup(machine, 'completion')
             success = not guest.failed
         finally:
             con.close()
@@ -1141,6 +1143,12 @@ class _Lab:
         self._nodes[name] = node
         return node
 
+    def _check_all(self):
+        self._check()
+        for node in self._nodes.values():
+            if node._guest is not None:
+                _check_startup(node._guest.machine, 'lab completion')
+
     def _check(self):
         if self._hub is not None:
             _check_startup(self._hub, 'lab network')
@@ -1193,7 +1201,7 @@ class _Lab:
             self._stack.enter_context(self._network())
             for node in self._nodes.values():
                 node._guest = self._stack.enter_context(vm(node.image, _node=node, mounts=node.mounts))
-                self._check()
+            self._check_all()
             self._running = True
         except BaseException:
             self._stack.__exit__(*sys.exc_info())
@@ -1208,7 +1216,7 @@ def lab():
         try:
             yield group
             if group._running:
-                group._check()
+                group._check_all()
         finally:
             group._running = False
             group._started = True
@@ -2053,12 +2061,17 @@ class _RunSignals:
     # Do not raise inside Popen or cleanup: wait for a safe cancellation point.
     def __init__(self):
         self.signum = None
+        self.committed = False
+
+    def commit(self):
+        self.check()
+        self.committed = True
 
     def request(self, signum, frame):
         self.signum = self.signum or signum
 
     def check(self):
-        if self.signum is not None:
+        if not self.committed and self.signum is not None:
             raise _RunCancelled(self.signum)
 
     def __enter__(self):
@@ -2068,7 +2081,7 @@ class _RunSignals:
     def __exit__(self, *exc):
         for s, handler in self.previous.items():
             signal.signal(s, handler)
-        if exc[0] is None:
+        if exc[0] is None and not self.committed:
             self.check()
 
 
@@ -2098,6 +2111,7 @@ def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False, *, ker
             for remote, local in collects:
                 guest.get(remote, local)
                 report["collected"].append(local)
+            signals.commit()
         rc = result.returncode
         report.update(ok=rc == 0, phase="completed")
     except _RunCancelled as error:
@@ -2339,7 +2353,7 @@ class _Instance:
                 info['ready'] = True
                 _save_state(self.state, info)
                 if signals:
-                    signals.check()
+                    signals.commit()
                 print(f'{self.name} ready; logs: {logs}', flush=True)
                 # virtiofsd exits on QEMU disconnect; never signal it by a saved PID.
                 shares.pop_all()

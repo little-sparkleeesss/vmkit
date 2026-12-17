@@ -338,6 +338,13 @@ class InstanceTests(unittest.TestCase):
             vmkit._Instance('dev', alias / 'nested').up('alpine')
         self.assertFalse((self.directory / 'nested').exists())
 
+    def test_late_signal_keeps_ready_instance(self):
+        with vmkit._RunSignals() as signals:
+            with patch('builtins.print', side_effect=lambda *a, **kw: signals.request(15, None)):
+                vmkit._Instance('dev', self.directory).up('alpine', signals)
+        self.assertTrue(json.loads(self.state.read_text())['ready'])
+        self.assertEqual(self.cli('down'), 0)
+
     def test_retry(self):
         self.assertEqual(self.cli('up'), 0)
         self.stop.side_effect = RuntimeError('stale PID')
