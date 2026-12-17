@@ -1264,7 +1264,7 @@ class SshConsole:
         self.port = port
         self.user = user
         self.keyfile = keyfile
-        self.timeout = timeout
+        self.timeout = _positive_timeout(timeout)
         self.strict_host_checking = strict_host_checking
         self.opts = ["-o", "ConnectTimeout=10"]
         if strict_host_checking:
@@ -1284,35 +1284,53 @@ class SshConsole:
 
     def connect(self, timeout: float | None = None):
         """等 SSH 可连(带退避);超时抛 Timeout。"""
-        t = timeout or self.timeout
+        t = _positive_timeout(self.timeout if timeout is None else timeout)
         deadline = time.monotonic() + t
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Timeout(f"ssh connect timeout to {self.dest}:{self.port}")
             try:
-                if self.run("true", timeout=5).returncode == 0:
+                if self.run("true", timeout=min(5, remaining)).returncode == 0:
                     return
             except Timeout:
                 pass
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise Timeout(f"ssh connect timeout to {self.dest}:{self.port}")
-            time.sleep(1)
+            time.sleep(min(1, remaining))
 
     def wait_drop(self, timeout: float = 120.0) -> None:
         """等 SSH 掉线（poll 直到连不上）；超时抛 Timeout。"""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        t = _positive_timeout(timeout)
+        deadline = time.monotonic() + t
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Timeout(f"ssh did not drop within {timeout}s: {self.dest}:{self.port}")
             try:
-                if self.run("true", timeout=3).returncode != 0:
+                if self.run("true", timeout=min(3, remaining)).returncode != 0:
                     return
             except Timeout:
-                return
-            time.sleep(2)
-        raise Timeout(f"ssh did not drop within {timeout}s: {self.dest}:{self.port}")
+                if deadline - time.monotonic() > 0:
+                    return
+                raise Timeout(f"ssh did not drop within {timeout}s: {self.dest}:{self.port}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Timeout(f"ssh did not drop within {timeout}s: {self.dest}:{self.port}")
+            time.sleep(min(2, remaining))
 
     def reboot_and_wait(self, *, verify: str | None = None,
                         drop_timeout: float = 120.0,
                         reconnect_timeout: float = 600.0,
                         verify_timeout: float = 30.0) -> None:
-        """触发远端重启：等 SSH 掉线 → 等回连 → 可选执行校验命令。"""
+        """触发远端重启：等 SSH 掉线 → 等回连 → 可选执行校验命令。
+
+        verify 命令非零退出时抛出 subprocess.CalledProcessError，保留 returncode/stdout/stderr。
+        """
+        drop_timeout = _positive_timeout(drop_timeout)
+        reconnect_timeout = _positive_timeout(reconnect_timeout)
+        verify_timeout = _positive_timeout(verify_timeout)
         try:
             self.run("sudo reboot", timeout=10)
         except Timeout:
@@ -1329,8 +1347,8 @@ class SshConsole:
         timeout = self.timeout if timeout is None else timeout
         script = _shell_command(command, timeout)
         try:
-            result = subprocess.run(self._ssh(script), capture_output=True, text=True,
-                                    errors='replace', timeout=timeout)
+            result = subprocess.run(self._ssh(script), capture_output=True,
+                                    encoding='utf-8', errors='replace', timeout=timeout)
         except subprocess.TimeoutExpired:
             raise Timeout(f"ssh cmd timeout: {command!r}")
         result.args = command
@@ -3115,6 +3133,8 @@ def _cli() -> int:
         return 0
 
     if ns.cmd == "ssh":
+        if not math.isfinite(ns.timeout) or ns.timeout <= 0:
+            shp.error('--timeout must be positive and finite')
         s = SshConsole(ns.host, port=ns.port, user=ns.user, keyfile=ns.key,
                        strict_host_checking=not ns.insecure)
         try:

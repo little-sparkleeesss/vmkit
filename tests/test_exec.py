@@ -155,5 +155,107 @@ with patch.object(vmkit, '_attached_guest') as attach:
                 self.assertEqual(self.cli('--ssh', 'host', '--', 'true'), (rc, ''))
 
 
+class SshConsoleTests(unittest.TestCase):
+    def test_run_decodes_utf8_under_ascii_locale(self):
+        child = (
+            "import os, sys, vmkit\n"
+            "cmd = [sys.executable, '-c', 'import sys; sys.stdout.buffer.write(b\"\\\\xc3\\\\xa9\\\\n\")']\n"
+            "vmkit.SshConsole._ssh = lambda self, script: cmd\n"
+            "out = vmkit.SshConsole('host').run('true').stdout\n"
+            "print(out.encode('utf-8').hex())\n"
+        )
+        env = dict(os.environ, LC_ALL='C', PYTHONUTF8='0', PYTHONCOERCECLOCALE='0',
+                   PYTHONPATH=str(Path(vmkit.__file__).parent))
+        result = subprocess.run([sys.executable, '-c', child], capture_output=True,
+                                text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'c3a90a')
+
+    def test_timeout_validation(self):
+        for bad in (0, -1, float('nan'), float('inf'), float('-inf'), True, '1', None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                vmkit.SshConsole('host', timeout=bad)
+        ssh = vmkit.SshConsole('host')
+        for timeout in (0, -1, float('nan'), float('inf'), True, '1'):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                ssh.run('true', timeout=timeout)
+            for method in (ssh.connect, ssh.wait_drop):
+                with self.subTest(method=method.__name__, timeout=timeout), self.assertRaises(ValueError):
+                    method(timeout=timeout)
+
+    def test_connect_uses_remaining_budget(self):
+        ssh = vmkit.SshConsole('host')
+        probes = []
+
+        def fake_run(command, timeout=None, check=False):
+            probes.append(timeout)
+            raise vmkit.Timeout('probe')
+
+        ssh.run = fake_run
+        with patch('vmkit.time.monotonic', side_effect=[0.0, 0.4, 0.4, 1.0]), \
+                patch('vmkit.time.sleep') as sleep:
+            with self.assertRaises(vmkit.Timeout):
+                ssh.connect(timeout=1)
+        self.assertEqual(probes, [0.6])
+        sleep.assert_called_once_with(0.6)
+
+    def test_wait_drop_probe_timeout_does_not_exhaust_budget(self):
+        ssh = vmkit.SshConsole('host')
+        probes = []
+
+        def fake_run(command, timeout=None, check=False):
+            probes.append(timeout)
+            raise vmkit.Timeout('probe')
+
+        ssh.run = fake_run
+        with patch('vmkit.time.monotonic', side_effect=[0.0, 0.5, 1.0]), patch('vmkit.time.sleep'):
+            with self.assertRaises(vmkit.Timeout):
+                ssh.wait_drop(timeout=1)
+        self.assertEqual(probes, [0.5])
+
+    def test_wait_drop_probe_timeout_with_budget_left_means_dropped(self):
+        ssh = vmkit.SshConsole('host')
+
+        def fake_run(command, timeout=None, check=False):
+            raise vmkit.Timeout('probe')
+
+        ssh.run = fake_run
+        with patch('vmkit.time.monotonic', side_effect=[0.0, 0.5, 0.6]), patch('vmkit.time.sleep'):
+            ssh.wait_drop(timeout=1)
+
+    def test_reboot_verify_raises_called_process_error_with_output(self):
+        ssh = vmkit.SshConsole('host')
+        calls = []
+
+        def fake_run(command, timeout=None, check=False):
+            calls.append((command, timeout, check))
+            if command == 'verify':
+                result = subprocess.CompletedProcess(['ssh'], 3, 'inactive\n', 'err\n')
+                if check:
+                    result.check_returncode()
+                return result
+            return subprocess.CompletedProcess([], 0, '', '')
+
+        with patch.object(ssh, 'wait_drop'), patch.object(ssh, 'connect'), \
+                patch.object(ssh, 'run', side_effect=fake_run):
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                ssh.reboot_and_wait(verify='verify', verify_timeout=9)
+        error = raised.exception
+        self.assertEqual((error.returncode, error.stdout, error.stderr), (3, 'inactive\n', 'err\n'))
+        self.assertEqual(calls[-1], ('verify', 9, True))
+
+    def test_cli_ssh_invalid_timeout_exits_2(self):
+        for scmd in ('wait', 'wait-drop'):
+            for timeout in ('nan', 'inf', '0', '-1'):
+                with self.subTest(scmd=scmd, timeout=timeout):
+                    with patch.object(sys, 'argv', ['vmkit.py', 'ssh', scmd, '--timeout', timeout]), \
+                            patch.object(sys, 'stderr', io.StringIO()), \
+                            patch.object(vmkit, 'SshConsole') as console, \
+                            self.assertRaises(SystemExit) as exc:
+                        vmkit._cli()
+                    self.assertEqual(exc.exception.code, 2)
+                    console.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
