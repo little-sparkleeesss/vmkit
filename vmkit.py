@@ -1417,6 +1417,10 @@ def _build_login(vm, con):
         con._startup_check = None
 
 
+def _print_block(text):
+    print(text, end="" if text.endswith("\n") else "\n", flush=True)
+
+
 def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_ISO,
                  apk_repos: list | None = None, mem: int = 1536, smp: int = 2,
                  size_gb: int = 2, http_port: int = 8080):
@@ -1441,9 +1445,63 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
     staging = tempfile.mkdtemp(prefix="vmkit-build-")
     try:
         staged = []  # [(basename, guest_path)]
+        used_names = set()
         for host_path, guest_path in bake_files:
-            shutil.copy(host_path, os.path.join(staging, os.path.basename(host_path)))
-            staged.append((os.path.basename(host_path), guest_path))
+            name = os.path.basename(host_path)
+            used_names.add(name)
+            shutil.copy(host_path, os.path.join(staging, name))
+            staged.append((name, guest_path))
+
+        def staged_name(base):
+            stem, dot, ext = base.rpartition('.')
+            if not dot:
+                stem, ext = base, ''
+            name, i = base, 1
+            while name in used_names:
+                name = f"{stem}-{i}.{ext}" if ext else f"{base}-{i}"
+                i += 1
+            used_names.add(name)
+            return name
+
+        # 仓库列表和安装后脚本可能随配置变长, 经 HTTP 投递, 不嵌入串口命令行.
+        repos_name = staged_name("apk-repositories")
+        with open(os.path.join(staging, repos_name), "w", encoding="utf-8") as f:
+            f.write("".join(r + "\n" for r in apk_repos))
+
+        post_name = staged_name("post-install.sh")
+        post_lines = [
+            "#!/bin/sh",
+            "set -e",
+            "for p in /dev/vda3 /dev/vda2 /dev/vda1; do",
+            '  [ -b "$p" ] || continue',
+            '  mount "$p" /mnt 2>/dev/null || continue',
+            "  if [ -f /mnt/etc/inittab ]; then",
+            f"    printf '%s\\n' {repos_args} > /mnt/etc/apk/repositories",
+            "    cp /etc/resolv.conf /mnt/etc/resolv.conf",
+            "    mkdir -p /mnt/etc/apk/keys",
+            "    cp /etc/apk/keys/* /mnt/etc/apk/keys/ 2>/dev/null || true",
+            f"    apk add --root /mnt --no-cache {pkgs_args} >/tmp/vmkit-apk-add.log 2>&1 "
+            "|| { tail -4 /tmp/vmkit-apk-add.log; exit 1; }",
+            "    tail -4 /tmp/vmkit-apk-add.log",
+            *[line for b, g in staged for line in (
+                f"    cp /tmp/{shlex.quote(b)} /mnt{shlex.quote(g)}",
+                f"    chmod +x /mnt{shlex.quote(g)}",
+            )],
+            "    cp /etc/autologin.sh /mnt/etc/autologin.sh 2>/dev/null || true",
+            "    chmod +x /mnt/etc/autologin.sh 2>/dev/null || true",
+            "    echo VERIFY:",
+            "    ls /mnt/usr/local/bin 2>/dev/null | head || true",
+            "    umount /mnt",
+            "    exit 0",
+            "  fi",
+            "  umount /mnt 2>/dev/null || true",
+            "done",
+            "echo 'root filesystem not found' >&2",
+            "exit 1",
+        ]
+        with open(os.path.join(staging, post_name), "w", encoding="utf-8") as f:
+            f.write("\n".join(post_lines) + "\n")
+
         httpd = subprocess.Popen(["python3", "-m", "http.server", str(http_port), "--bind", "127.0.0.1"],
                                  cwd=staging, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1)
@@ -1469,16 +1527,20 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
             _build_login(vm, con)
             print("== build shell ok ==", flush=True)
 
-            def step(name, cmd, to=60):
+            def step(name, cmd, to=60, check=False):
                 result = con.run(cmd, timeout=to)
-                print(f">>> {name} [rc={result.returncode}]\n{result.stdout}", flush=True)
+                _print_block(f">>> {name} [rc={result.returncode}]\n{result.stdout}")
+                if check and result.returncode != 0:
+                    raise RuntimeError(f"{name} failed (rc={result.returncode})")
 
             step("static slirp",
                  f"ip link set eth0 up; ip addr add {SLIRP_IP}/24 dev eth0; "
                  f"ip route add default via {SLIRP_GW}; "
                  f"printf 'nameserver {SLIRP_DNS}\\n' > /etc/resolv.conf; ip addr show eth0 | grep 'inet '", 15)
+            repo_url = urllib.parse.quote(repos_name, safe="")
             step("apk repos + update",
-                 f"printf '%s\\n' {repos_args} > /etc/apk/repositories; apk update 2>&1 | tail -2", 120)
+                 f"wget -q --timeout=60 -O /etc/apk/repositories "
+                 f"http://{SLIRP_GW}:{http_port}/{repo_url} && apk update 2>&1 | tail -2", 120, check=True)
             # 投递 bake_files 到 live(后续 post-copy 到目标盘)
             for base, _gpath in staged:
                 bpath = shlex.quote(base)                    # 本地路径
@@ -1499,24 +1561,14 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
                  "rc-update show default | grep -E 'sshd'", 15)
             step("setup-disk -m sys",
                  "export ERASE_DISKS=/dev/vda SWAP_SIZE=128 BOOTLOADER=syslinux; setup-disk -m sys /dev/vda 2>&1 | tail -20", 600)
-            # setup-disk 后:apk add --root /mnt 装包 + post-copy bake_files + autologin
-            postcmd = (
-                "for p in /dev/vda3 /dev/vda2 /dev/vda1; do "
-                "[ -b \"$p\" ] || continue; mount $p /mnt 2>/dev/null || continue; "
-                "if [ -f /mnt/etc/inittab ]; then "
-                f"printf '%s\\n' {repos_args} > /mnt/etc/apk/repositories; "
-                "cp /etc/resolv.conf /mnt/etc/resolv.conf; "
-                "mkdir -p /mnt/etc/apk/keys; cp /etc/apk/keys/* /mnt/etc/apk/keys/ 2>/dev/null; "
-                f"apk add --root /mnt --no-cache {pkgs_args} 2>&1 | tail -4; "
-                + "".join(
-                    f"cp /tmp/{shlex.quote(b)} /mnt{shlex.quote(g)}; chmod +x /mnt{shlex.quote(g)}; "
-                    for b, g in staged)
-                + "cp /etc/autologin.sh /mnt/etc/autologin.sh 2>/dev/null; "
-                "chmod +x /mnt/etc/autologin.sh 2>/dev/null; "
-                "echo VERIFY:; ls /mnt/usr/local/bin 2>/dev/null | head; "
-                "umount /mnt; break; fi; umount /mnt 2>/dev/null; done"
-            )
-            step("post-install apk add --root + copy bake_files", postcmd, 400)
+            # setup-disk 后:下载安装后脚本, 再 apk add --root /mnt + post-copy bake_files + autologin
+            post_url = urllib.parse.quote(post_name, safe="")
+            post_path = "/tmp/" + post_name
+            step("download post-install script",
+                 f"wget -q --timeout=60 -O {shlex.quote(post_path)} "
+                 f"http://{SLIRP_GW}:{http_port}/{post_url}", 90, check=True)
+            step("post-install apk add --root + copy bake_files",
+                 f"sh {shlex.quote(post_path)}", 400, check=True)
             step("poweroff", "poweroff", 10)
             time.sleep(4)
         finally:
@@ -1544,6 +1596,7 @@ def build_fedora_cloud(*, out_qcow2: str, release: int, arch: str = "x86_64",
     产出可复用 qcow2。通用起 VM/SSH/provision 部分复用 provision_cloud_vm。
     需要 host 的 mkisofs/genisoimage。
     """
+    extra_disks = _validate_disks(extra_disks, 'extra_disks')
     import urllib.request
     image_dir = (f"https://download.fedoraproject.org/pub/fedora/linux/releases/"
                  f"{release}/Cloud/{arch}/images/")
@@ -1616,7 +1669,7 @@ def build_fedora_cloud(*, out_qcow2: str, release: int, arch: str = "x86_64",
             extra_disks=extra_disks, mem=mem, smp=smp, boot="c",
             poweroff_after=True)
         if out:
-            print(out)
+            _print_block(out)
         if rc != 0:
             raise RuntimeError(f"provision 失败 rc={rc}")
         print(f">> built {out_qcow2}", flush=True)
@@ -1647,9 +1700,9 @@ def provision_cloud_vm(*, out_qcow2: str, host_port: int, ssh_user: str,
     （rc=255）；poweroff_after=True 时跑完由本函数执行 sudo poweroff。VM 退出或
     超时后统一清理（QemuVM.kill）。
     """
+    extra_disks = _validate_disks(extra_disks, 'extra_disks')
     assert_port_free("127.0.0.1", host_port)
-    disks = [{"path": out_qcow2, "format": "qcow2"}]
-    disks.extend(extra_disks or [])
+    disks = [{"path": out_qcow2, "format": "qcow2"}, *extra_disks]
     vm = QemuVM("vmkit-provision",
                 disks=disks,
                 cdrom=seed_iso,
@@ -3090,15 +3143,27 @@ def _cli() -> int:
         return 0
 
     if ns.cmd == "provision-cloud":
-        with open(ns.spec) as f:
-            spec = json.load(f)
+        try:
+            with open(ns.spec) as f:
+                spec = json.load(f)
+            if not isinstance(spec, dict):
+                raise ValueError('spec must be a JSON object')
+        except (OSError, ValueError) as e:
+            print(f"provision-cloud: {e}", file=sys.stderr)
+            return 2
         try:
             out, rc = provision_cloud_vm(**spec)
         except Timeout as e:
             print(f"provision-cloud: timeout: {e}", file=sys.stderr)
             return 124
+        except (ValueError, TypeError) as e:
+            print(f"provision-cloud: {e}", file=sys.stderr)
+            return 2
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            print(f"provision-cloud: {e}", file=sys.stderr)
+            return 125
         if out:
-            print(out)
+            sys.stdout.write(out)
         return rc
 
     if ns.cmd == "logfilter":

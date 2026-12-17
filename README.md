@@ -259,9 +259,9 @@ vmkit.build_base(
 
 **构建会替换输出磁盘**，请使用未被占用的新路径。Alpine 构建器在 `setup-disk` 完成后向目标系统安装额外软件包、复制文件并配置串口自动登录。构建期间使用 QEMU 用户态网络，与 `run` 默认无网卡的环境不同。
 
-使用 Fedora Cloud 时，`build_base(distro="fedora-cloud", ...)` 下载 qcow2 镜像，通过 cloud-init 和 SSH 配置系统。已有云镜像可以直接用 `provision_cloud_vm()`。制作 NoCloud 引导盘需要 `mkisofs` 或 `genisoimage`。这条路径使用 SSH，不适用前面的 Alpine 串口登录流程。
+使用 Fedora Cloud 时，`build_base(distro="fedora-cloud", ...)` 下载 qcow2 镜像，通过 cloud-init 和 SSH 配置系统。已有云镜像可以直接用 `provision_cloud_vm()`。`extra_disks` 与 `QemuVM.disks` 使用相同的字典格式，每项必须包含 `path` 和 `format`，可选 `if`、`index`、`extra`，例如 `[{"path": "disks/data.qcow2", "format": "qcow2"}]`。制作 NoCloud 引导盘需要 `mkisofs` 或 `genisoimage`。这条路径使用 SSH，不适用前面的 Alpine 串口登录流程。
 
-从 CLI 调用时，`build` 的 JSON 文件填写对应构建器的参数，`provision-cloud` 的 JSON 文件填写 `provision_cloud_vm()` 的参数。它们和 `run` 使用的 `image.json` 用途不同。
+从 CLI 调用时，`build` 的 JSON 文件填写对应构建器的参数，`provision-cloud` 的 JSON 文件填写 `provision_cloud_vm()` 的参数。它们和 `run` 使用的 `image.json` 用途不同。`provision-cloud` 配置错误返回 `2`，超时返回 `124`，运行环境错误返回 `125`。
 
 ### 自定义 QEMU 配置
 
