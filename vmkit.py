@@ -2763,14 +2763,15 @@ def _cli() -> int:
     import argparse, json
     argv = sys.argv[1:]
 
-    if argv[:1] == ['exec'] and len(argv) >= 2 and not argv[1].startswith('-'):
+    if (argv[:1] == ['exec'] and len(argv) >= 2 and not argv[1].startswith('--')
+            and argv[1] != '-h'):
         if len(argv) < 3:
-            print("用法: vmkit.py exec <sock> '<cmd>'", file=sys.stderr)
+            _diagnostic("用法: vmkit.py exec <sock> '<cmd>'")
             return 2
-        # Only inspect the first token after NAME, never guest command arguments.
+        # Only an option-like first token makes a later -- a named exec delimiter.
         # A bare --dir/--timeout can itself be the legacy command string.
         first = argv[2]
-        if (first == '--' or first.startswith(('--dir=', '--timeout='))
+        if ((first.startswith('-') and '--' in argv[2:]) or first.startswith(('--dir=', '--timeout='))
                 or (first in ('--dir', '--timeout') and len(argv) > 3 and argv[3] != '--check')
                 or (first in ('-h', '--help') and _valid_instance(argv[1]))):
             return _named_exec(argv[1:])

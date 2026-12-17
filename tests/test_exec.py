@@ -22,7 +22,8 @@ class ExecTests(unittest.TestCase):
         run = guest.return_value.run
         run.return_value.stdout = "  result"
         run.return_value.returncode = 37
-        for options, directory, timeout in [((), "logs", 30), (("--dir", "tmp", "--timeout", "9"), "tmp", 9)]:
+        for options, directory, timeout in [((), "logs", 30), (("--time", "7"), "logs", 7),
+                                            (("--dir", "tmp", "--timeout", "9"), "tmp", 9)]:
             with self.subTest(options=options):
                 console.reset_mock()
                 args = ["printf", "a b", "--", "--check", ""]
@@ -95,8 +96,14 @@ class ExecTests(unittest.TestCase):
         for args in [('cmd', '--'), ('--dir',), ('--timeout',)]:
             self.assertEqual(self.cli('a.sock', *args)[0], 0)
             serial.assert_called_with('a.sock', args[0])
+        self.assertEqual(self.cli('-s.sock', 'true')[0], 0)
+        serial.assert_called_with('-s.sock', 'true')
         serial.reset_mock()
         with patch.object(sys, 'stderr', io.StringIO()):
+            for option in ('--tiemout', '--dri', '--check'):
+                with self.assertRaises(SystemExit) as exc:
+                    self.cli('dev', option, '--', 'true')
+                self.assertEqual(exc.exception.code, 2)
             for arg, rc in [('--help', 0), ('-h', 0), ('--dir=tmp', 2), ('--timeout=3', 2)]:
                 with self.assertRaises(SystemExit) as exc:
                     self.cli('dev', arg)
