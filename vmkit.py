@@ -1723,6 +1723,76 @@ def _save_state(path, data):
                 os.unlink(f.name)
 
 
+@contextmanager
+def _registered_file(path, register):
+    # Record the inode before publishing the final name. link never replaces a file.
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), mode='w', delete=False) as f:
+        try:
+            st = os.fstat(f.fileno())
+            register([st.st_dev, st.st_ino])
+            os.link(f.name, path)
+        finally:
+            os.unlink(f.name)
+        yield f
+
+
+# No exec until the parent has atomically recorded this very PID. If the
+# manager dies first, the pipe closes without a token and the launcher exits.
+_EXEC_GATE = """import os, sys
+fd = int(sys.argv[1])
+if os.read(fd, 1) != b'1':
+    sys.exit(1)
+os.close(fd)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
+def _start_registered(machine, record, save, *, transfer=None, timeout=5):
+    """Only for persistent foreground VMs. Publish owned sockets before exec."""
+    with ExitStack() as stack:
+        listeners = []
+        endpoints = [('socket' if transfer else 'sock', machine.serial_sock, 'vmkit_uart')]
+        if transfer:
+            endpoints.append(('transfer', transfer, 'transfer'))
+        for key, path, tag in endpoints:
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            listeners.append(listener)
+            # Short sibling name keeps the AF_UNIX path within its original budget.
+            tmp = os.path.join(os.path.dirname(path), uuid.uuid4().hex[:8])
+            listener.bind(tmp)
+            try:
+                record[key] = VMGroup._identity(tmp, stat.S_IFSOCK)
+                save()
+                os.link(tmp, path)
+            finally:
+                os.unlink(tmp)
+            machine.extra += ['-chardev', f'socket,id={tag},fd={listener.fileno()},server=on,wait=off']
+        machine.serial = 'chardev:vmkit_uart'
+        if transfer:
+            machine.extra += ['-device', 'virtio-serial-pci', '-device',
+                              'virtserialport,chardev=transfer,name=vmkit.transfer']
+        machine.logf = open(machine.log_path, 'ab')
+        r, w = os.pipe()
+        try:
+            machine.proc = subprocess.Popen(
+                [sys.executable, '-I', '-S', '-c', _EXEC_GATE, str(r), *machine._cmd()],
+                pass_fds=(r, *(s.fileno() for s in listeners)), start_new_session=True,
+                stdout=machine.logf, stderr=subprocess.STDOUT)
+            record.update(pid=machine.proc.pid, phase='starting')
+            save()
+            os.write(w, b'1')
+        finally:
+            os.close(w)
+            os.close(r)
+        deadline = time.monotonic() + timeout
+        while not all(s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) for s in listeners):
+            _check_startup(machine, 'serial socket')
+            if time.monotonic() >= deadline:
+                raise Timeout(f'{machine.name}: serial socket: timeout after {timeout}s; see {machine.log_path}')
+            time.sleep(0.05)
+        _check_startup(machine, 'serial socket')
+
+
 class VMGroup:
     """从 base 镜像稀疏克隆起一组 VM,挂虚拟总线,串口编排。"""
 
@@ -1771,12 +1841,16 @@ class VMGroup:
             self._pid_identity = None
             self._save()
             try:
-                with open(self._pidfile, "x") as pids:
-                    self._pid_identity = self._identity(self._pidfile, stat.S_IFREG)
+                def register_pidfile(identity):
+                    self._pid_identity = identity
                     self._save()
+
+                with _registered_file(self._pidfile, register_pidfile) as pids:
                     for name, cfg in vms.items():
                         disk, sock = self._paths(name)
                         log = os.path.join(self.logs_dir, name + ".qemu.log")
+                        if os.path.lexists(disk):
+                            raise FileExistsError(disk)
                         if os.path.lexists(sock):
                             raise FileExistsError(sock)
                         if os.path.lexists(log):
@@ -1788,26 +1862,23 @@ class VMGroup:
                         vm = QemuVM(name, serial_sock=sock, disks=[disk], nics=nics,
                                     mem=cfg.get("mem", 256), smp=cfg.get("smp", 1),
                                     log_path=log, extra=["-uuid", token])
-                        with open(disk, "xb"):
-                            rec = self._members[name] = {"disk": self._identity(disk, stat.S_IFREG),
-                                                         "uuid": token, "pid": None, "sock": None}
-                        self._save()
+                        def register_disk(identity):
+                            self._members[name] = dict(disk=identity, uuid=token, pid=None,
+                                                       sock=None, phase='creating')
+                            self._save()
+
+                        with _registered_file(disk, register_disk):
+                            pass
+                        rec = self._members[name]
                         subprocess.run(["cp", "--sparse=always", self.base_raw, disk], check=True)
                         self.vms[name] = vm
-                        vm.start(clean_serial=False)
-                        rec["pid"] = vm.proc.pid
+                        _start_registered(vm, rec, self._save)
+                        rec['phase'] = 'running'
                         self._save()
                         print(name, vm.proc.pid, file=pids, flush=True)
-                        deadline = time.monotonic() + 5
-                        while not os.path.lexists(sock):
-                            _check_startup(vm, "serial socket")
-                            if time.monotonic() >= deadline:
-                                raise Timeout(f"{name}: serial socket: timeout after 5s; see {log}")
-                            time.sleep(0.05)
-                        rec["sock"] = self._identity(sock, stat.S_IFSOCK)
-                        self._save()
-                        _check_startup(vm, "serial socket")
                         print(f"  {name:12s} pid={vm.proc.pid} mem={vm.mem} nics={len(nics)}", flush=True)
+                for vm in self.vms.values():
+                    _check_startup(vm, 'group completion')
                 print(f">> {len(self.vms)} VMs launched. socks: {self.logs_dir}/<name>.sock", flush=True)
             except BaseException as error:
                 try:
@@ -1833,7 +1904,9 @@ class VMGroup:
                             vm.proc.wait(timeout=5)
                 elif rec["pid"] is not None:
                     _stop_group_pid(rec["pid"], rec["uuid"], name)
-                rec["pid"] = None
+                elif rec.get('phase') not in ('creating', 'cleanup_pending'):
+                    raise RuntimeError('cannot verify interrupted launch without a PID')
+                rec.update(pid=None, phase='cleanup_pending')
                 for path, key, kind in ((sock, "sock", stat.S_IFSOCK), (disk, "disk", stat.S_IFREG)):
                     try:
                         if self._identity(path, kind) != rec[key]:
@@ -2051,6 +2124,13 @@ def _collect_spec(value):
     if not remote.startswith("/") or remote.endswith("/") or not local or local.endswith("/"):
         raise ValueError("expected /absolute/guest/path:LOCAL")
     return remote, local
+
+
+def _diagnostic(message):
+    try:
+        print(message, file=sys.stderr)
+    except (OSError, ValueError):  # Broken pipe, full filesystem or closed stream.
+        pass
 
 
 class _RunCancelled(BaseException):
@@ -2271,14 +2351,20 @@ class _Instance:
         return paths
 
     def _cleanup(self, info):
-        for path in self._share_files(info):
+        # Only cleanup tolerates a missing log directory. A replaced directory
+        # or an invalid identity must still fail closed.
+        try:
+            paths = self._share_files(info)
+            transfer = self._transfer_socket(info)
+        except FileNotFoundError:
+            paths, transfer = [], None
+        if transfer:
+            paths.append(transfer)
+        for path in paths:
             try:
                 os.unlink(path)
             except FileNotFoundError:
                 pass
-        transfer = self._transfer_socket(info)
-        if transfer:
-            os.unlink(transfer)
         for path, key, kind in ((self.sock, 'socket', stat.S_IFSOCK), (self.disk, 'disk', stat.S_IFREG)):
             try:
                 if VMGroup._identity(path, kind) != info[key]:
@@ -2301,10 +2387,11 @@ class _Instance:
             logs = tempfile.mkdtemp(dir=self.directory, prefix=self.name + '-')
             info = dict(name=self.name, directory=self.directory, image=image, logs=logs,
                         logs_id=VMGroup._identity(logs, stat.S_IFDIR),
-                        uuid=str(uuid.uuid4()), pid=None, socket=None, disk=None, ready=False, rebootable=True)
+                        uuid=str(uuid.uuid4()), pid=None, socket=None, disk=None, ready=False, rebootable=True,
+                        phase='creating', starting=False)
             machine = QemuVM(self.name, serial_sock=self.sock, mem=spec['memory'], smp=spec['cpus'],
                              disks=[{'path': self.disk, 'format': 'qcow2'}], no_reboot=False,
-                             extra=['-nic', 'none', '-uuid', info['uuid'], *_transfer_args(logs)],
+                             extra=['-nic', 'none', '-uuid', info['uuid']],
                              log_path=os.path.join(logs, 'qemu.log'))
             machine._run_signals = signals
             shares = ExitStack()
@@ -2319,26 +2406,20 @@ class _Instance:
                             path = os.path.join(logs, tag + suffix)
                             if os.path.lexists(path):
                                 info['share_files'][tag + suffix] = VMGroup._identity(path, kind)
-                with open(self.disk, 'xb'):
-                    info['disk'] = VMGroup._identity(self.disk, stat.S_IFREG)
-                _save_state(self.state, info)
+                def save():
+                    _save_state(self.state, info)
+
+                def register_disk(identity):
+                    info['disk'] = identity
+                    save()
+
+                with _registered_file(self.disk, register_disk):
+                    pass
                 create_overlay(spec['disk'], self.disk, backing_format=spec['format'])
                 if signals:
                     signals.check()
                 info['starting'] = True
-                _save_state(self.state, info)
-                machine.start(clean_serial=False)
-                info['starting'] = False
-                info['pid'] = machine.proc.pid
-                _save_state(self.state, info)
-                deadline = time.monotonic() + 30
-                while not os.path.lexists(self.sock):
-                    _check_startup(machine, 'serial socket')
-                    if time.monotonic() >= deadline:
-                        raise Timeout(f'{self.name}: serial socket timeout')
-                    time.sleep(0.05)
-                info['socket'] = VMGroup._identity(self.sock, stat.S_IFSOCK)
-                _save_state(self.state, info)
+                _start_registered(machine, info, save, transfer=os.path.join(logs, 'transfer.sock'), timeout=30)
                 con = Console(self.sock, log_path=os.path.join(logs, 'serial.log'))
                 try:
                     _build_login(machine, con)
@@ -2349,8 +2430,9 @@ class _Instance:
                     con.close()
                 if info['socket'] != VMGroup._identity(self.sock, stat.S_IFSOCK):
                     raise RuntimeError(f'ownership changed: {self.sock}')
-                info['transfer'] = VMGroup._identity(os.path.join(logs, 'transfer.sock'), stat.S_IFSOCK)
-                info['ready'] = True
+                if info['transfer'] != VMGroup._identity(os.path.join(logs, 'transfer.sock'), stat.S_IFSOCK):
+                    raise RuntimeError('transfer socket ownership changed')
+                info.update(ready=True, starting=False, phase='running')
                 _save_state(self.state, info)
                 if signals:
                     signals.commit()
@@ -2358,18 +2440,19 @@ class _Instance:
                 # virtiofsd exits on QEMU disconnect; never signal it by a saved PID.
                 shares.pop_all()
             except BaseException:
-                print(f'up {self.name} failed; logs: {logs}', file=sys.stderr)
-                info.update(starting=False, ready=False)
+                info.update(starting=False, ready=False, phase='stopping')
                 if machine.proc is not None:
                     info['pid'] = machine.proc.pid
                 try:
                     with shares:
                         _stop_foreground(machine)
-                    info['pid'] = None
+                    info.update(pid=None, phase='cleanup_pending')
                     self._cleanup(info)
                 except Exception:
                     _save_state(self.state, info)
                     raise
+                finally:
+                    _diagnostic(f'up {self.name} failed; logs: {logs}')
                 raise
             finally:
                 if machine.logf:
@@ -2392,7 +2475,7 @@ class _Instance:
         if info is None:
             info = self.read()
         pid = info['pid']
-        state = 'starting' if info.get('starting') else 'stopped'
+        state = 'starting' if info.get('phase') == 'creating' or (info.get('starting') and pid is None) else 'stopped'
         if pid is not None:
             with _verified_pid(pid, info['uuid'], self.name) as fd:
                 if fd is not None:
@@ -2436,8 +2519,8 @@ class _Instance:
                         return
             if info is not None:
                 token = info['uuid']
-                # up 和 down 都会短暂写入 pid=None, 不能当作已经停止.
-                if info['pid'] is not None:
+                # Only an explicit cleanup phase proves a null PID is terminal.
+                if info['pid'] is not None or info.get('phase') == 'cleanup_pending':
                     try:
                         state = self.status(info)['status']
                     except FileNotFoundError:
@@ -2545,7 +2628,7 @@ class _Instance:
                 if self.read() != info or self.status(info)['status'] != 'running':
                     raise RuntimeError('instance changed before reboot')
                 remaining()
-                info['ready'] = False
+                info.update(ready=False, phase='rebooting')
                 _save_state(self.state, info)
                 # 丢弃旧提示符, 等新系统自行启动. 不向 SYSLINUX 发送回车.
                 token = uuid.uuid4().hex
@@ -2557,7 +2640,7 @@ class _Instance:
                     raise RuntimeError('guest boot_id unchanged')
                 if info.get('mounts'):
                     _mount_shares(guest, info['mounts'], remaining())
-                ready = dict(info, ready=True)
+                ready = dict(info, ready=True, phase='running')
                 if self.read() != info or self.status(ready)['status'] != 'running':
                     raise RuntimeError('instance changed during reboot')
                 remaining()
@@ -2577,13 +2660,17 @@ class _Instance:
             with open(self.state) as f:
                 info = json.load(f)
             if (not isinstance(info, dict) or info.get('name') != self.name
-                    or info.get('directory') != self.directory or info.get('starting')
+                    or info.get('directory') != self.directory
                     or not {'uuid', 'pid', 'socket', 'disk'} <= info.keys()):
                 raise RuntimeError(f'instance ownership mismatch: {self.state}')
             if info['pid'] is not None:
+                # Keep the last verified state if stopping is refused or times out.
                 _stop_group_pid(info['pid'], info['uuid'], self.name)
-                info.update(pid=None, ready=False)
-                _save_state(self.state, info)
+            elif info.get('phase') not in ('creating', 'cleanup_pending') and (
+                    info.get('starting') or info.get('phase') is not None):
+                raise RuntimeError('cannot verify interrupted startup without a PID')
+            info.update(pid=None, ready=False, starting=False, phase='cleanup_pending')
+            _save_state(self.state, info)
             self._cleanup(info)
 
 
@@ -2899,10 +2986,10 @@ def _cli() -> int:
                 instance.down()
             return 0
         except _RunCancelled as error:
-            print(f'up {ns.name}: cancelled', file=sys.stderr)
+            _diagnostic(f'up {ns.name}: cancelled')
             return 128 + error.args[0]
         except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            print(f'{ns.cmd} {ns.name}: {error}', file=sys.stderr)
+            _diagnostic(f'{ns.cmd} {ns.name}: {error}')
             return 124 if isinstance(error, Timeout) else 125
 
     if ns.cmd == 'cp':

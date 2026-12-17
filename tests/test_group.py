@@ -1,7 +1,6 @@
 """VMGroup tests: no QEMU, system process reads, real signals or networking."""
 import io
 import json
-import stat
 import sys
 import tempfile
 import unittest
@@ -31,10 +30,8 @@ class GroupTests(unittest.TestCase):
         self.mock("vmkit.subprocess.run")
         self.mock("vmkit.subprocess.Popen", side_effect=self.spawn)
         self.remote = self.mock("vmkit._stop_group_pid")
-        # Placeholder files stand in for QEMU sockets.
-        identity = vmkit.VMGroup._identity
-        self.mock("vmkit.VMGroup._identity", side_effect=lambda p, kind:
-                  identity(p, stat.S_IFREG if kind == stat.S_IFSOCK else kind))
+        # Stand in for QEMU taking over the pre-bound descriptors.
+        self.listen = self.mock('vmkit.socket.socket.getsockopt', return_value=1)
 
     def mock(self, target, **kwargs):
         context = patch(target, **kwargs)
@@ -47,7 +44,6 @@ class GroupTests(unittest.TestCase):
     def spawn(self, args, **kwargs):
         if args[args.index("-name") + 1] == "b":
             raise OSError("start failed")
-        (self.logs / "a.sock").touch()
         return self.proc
 
     def assert_clean(self):
@@ -64,6 +60,7 @@ class GroupTests(unittest.TestCase):
             self.g.launch(self.spec)
         self.assert_clean()
         self.proc.poll.return_value = None
+        self.listen.return_value = 0
         with patch("vmkit.time.monotonic", side_effect=[0, 6]):
             with self.assertRaisesRegex(vmkit.Timeout, "a: serial socket: timeout.*a.qemu.log"):
                 self.g.launch(self.spec)
@@ -106,6 +103,52 @@ class GroupTests(unittest.TestCase):
         self.remote.assert_not_called()
         self.assert_clean()
         self.g.stop()
+
+    def test_gate_aborts_when_pid_save_fails(self):
+        original = self.g._save
+        def save():
+            rec = self.g._members.get('a')
+            if rec and rec['pid']:
+                persisted = json.loads(self.state.read_text())['members']['a']
+                self.assertEqual(persisted['phase'], 'creating')
+                self.assertTrue(persisted['sock'])
+                raise OSError('cannot save pid')
+            original()
+        with patch.object(self.g, '_save', side_effect=save), patch('vmkit.os.write') as write:
+            with self.assertRaisesRegex(OSError, 'cannot save pid'):
+                self.g.launch(self.spec)
+            self.assertFalse(any(call.args[1] == b'1' for call in write.call_args_list))
+        self.proc.wait.assert_called_once()
+        self.assert_clean()
+
+    def test_legacy_unknown_process_is_not_cleaned(self):
+        self.g.launch(self.spec)
+        self.g.vms['a'].logf.close()
+        data = json.loads(self.state.read_text())
+        rec = data['members']['a']
+        rec.update(pid=None, sock=None)
+        del rec['phase']
+        self.state.write_text(json.dumps(data))
+        (self.logs / 'a.sock').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'cannot verify'):
+            self.group().stop()
+        self.assertTrue((self.disks / 'a.raw').exists())
+        self.assertTrue(self.state.exists())
+        self.remote.assert_not_called()
+
+    def test_recheck_prior_members(self):
+        second = Mock(pid=2345)
+        second.poll.return_value = None
+        def start(*args, **kw):
+            if 'b' in args[0]:
+                self.proc.poll.return_value = 1
+                return second
+            return self.proc
+        with patch('vmkit.subprocess.Popen', side_effect=start):
+            with self.assertRaisesRegex(RuntimeError, 'a: group completion'):
+                self.g.launch({**self.spec, 'b': {'nics': []}})
+        second.wait.assert_called_once()
+        self.assert_clean()
 
     def test_cli_stop(self):
         self.g.launch(self.spec)

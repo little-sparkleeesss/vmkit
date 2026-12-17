@@ -1,8 +1,7 @@
-"""Mocked persistent serial lifecycle. No VM, sockets, signals or procfs reads."""
+"""Mocked persistent lifecycle with local Unix sockets; no VM or procfs reads."""
 import io
 import json
 from pathlib import Path
-import stat
 import sys
 import tempfile
 import unittest
@@ -35,13 +34,10 @@ class InstanceTests(unittest.TestCase):
         self.proc = Mock(pid=1234)
         self.proc.poll.return_value = None
         self.spawn = self.mock('vmkit.subprocess.Popen', side_effect=self.start)
-        identity = vmkit.VMGroup._identity
-        self.mock('vmkit.VMGroup._identity', side_effect=lambda p, kind:
-                  identity(p, stat.S_IFREG if kind == stat.S_IFSOCK else kind))
+        # Stand in for QEMU taking over the pre-bound descriptors.
+        self.listen = self.mock('vmkit.socket.socket.getsockopt', return_value=1)
 
     def start(self, *args, **kwargs):
-        self.sock.touch()
-        (Path(json.loads(self.state.read_text())['logs']) / 'transfer.sock').touch()
         return self.proc
 
     def cli(self, action, name='dev'):
@@ -331,6 +327,28 @@ class InstanceTests(unittest.TestCase):
         self.spawn.assert_not_called()
         self.stop.assert_not_called()
 
+    def test_down_missing_or_replaced_logs(self):
+        self.assertEqual(self.cli('up'), 0)
+        logs = Path(json.loads(self.state.read_text())['logs'])
+        moved = logs.rename(self.directory / 'moved')
+        logs.mkdir()
+        self.assertEqual(self.cli('down'), 125)
+        logs.rmdir()
+        logs.symlink_to(moved)
+        self.assertEqual(self.cli('down'), 125)
+        logs.unlink()
+        self.assertEqual(self.cli('down'), 0)
+        self.assert_clean()
+        self.assertTrue((moved / 'transfer.sock').exists())
+        self.stop.assert_called_once()
+
+    def test_broken_diagnostic_does_not_skip_rollback(self):
+        self.login.side_effect = vmkit.Timeout('login')
+        with patch.object(sys.stderr, 'write', side_effect=BrokenPipeError()):
+            self.assertEqual(self.cli('up'), 124)
+        self.proc.wait.assert_called_once()
+        self.assert_clean()
+
     def test_up_rejects_alias_before_creation(self):
         alias = self.directory / 'alias'
         alias.symlink_to(self.directory)
@@ -345,6 +363,30 @@ class InstanceTests(unittest.TestCase):
         self.assertTrue(json.loads(self.state.read_text())['ready'])
         self.assertEqual(self.cli('down'), 0)
 
+    def test_recover_starting_with_registered_pid(self):
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        info.update(starting=True, ready=False, phase='starting')
+        self.state.write_text(json.dumps(info))
+        self.assertEqual(self.cli('down'), 0)
+        self.stop.assert_called_once_with(info['pid'], info['uuid'], 'dev')
+        self.assert_clean()
+
+    def test_pre_exec_recovery_and_ambiguous_legacy_record(self):
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        info.update(starting=True, ready=False, pid=None)
+        del info['phase']
+        self.state.write_text(json.dumps(info))
+        self.assertEqual(self.cli('down'), 125)
+        self.assertTrue(self.disk.exists())
+        info['phase'] = 'creating'
+        self.state.write_text(json.dumps(info))
+        self.assertEqual(self.inspect('wait', 'dev', '--for', 'stopped', '--timeout', '0.01')[0], 124)
+        self.assertEqual(self.cli('down'), 0)
+        self.stop.assert_not_called()
+        self.assert_clean()
+
     def test_retry(self):
         self.assertEqual(self.cli('up'), 0)
         self.stop.side_effect = RuntimeError('stale PID')
@@ -356,6 +398,7 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(self.cli('down'), 125)
         self.assertEqual(self.disk.read_text(), 'foreign')
         self.assertIsNone(json.loads(self.state.read_text())['pid'])
+        self.assertEqual(self.inspect('wait', 'dev', '--for', 'stopped', '--timeout', '0.1')[0], 0)
         self.disk.unlink()
         self.assertEqual(self.cli('down'), 0)
         self.assertEqual(self.stop.call_count, 2)

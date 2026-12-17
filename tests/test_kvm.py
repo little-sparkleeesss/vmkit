@@ -74,6 +74,36 @@ class KVMTests(unittest.TestCase):
             self.assertEqual(mode.strip(), expected_mode)
             self.assertEqual(digest.split()[0], sha256(src))
 
+    def test_interrupted_up(self):
+        vmkit = self.load_vmkit()
+        script = '''import os, sys, vmkit
+save = vmkit._save_state
+def interrupt(path, data):
+    if data.get('pid') and sys.argv[2] == 'before':
+        os._exit(41)
+    save(path, data)
+vmkit._save_state = interrupt
+vmkit._build_login = lambda *args: os._exit(42)
+vmkit._Instance('dev', sys.argv[1]).up('alpine')
+'''
+        for point, rc in [('before', 41), ('after', 42)]:
+            directory = self.root / ('logs,' + point)
+            instance = vmkit._Instance('dev', directory)
+            try:
+                result = subprocess.run([sys.executable, '-c', script, str(directory), point],
+                                        cwd=ROOT, timeout=60)
+                self.assertEqual(result.returncode, rc)
+                info = instance.read()
+                self.assertEqual(info['pid'] is None, point == 'before')
+            finally:
+                instance.down()
+            if info['pid'] is not None:
+                with vmkit._verified_pid(info['pid'], info['uuid'], 'dev') as fd:
+                    self.assertIsNone(fd)
+            self.assertFalse(Path(instance.state).exists())
+            self.assertFalse(Path(instance.disk).exists())
+            self.assertFalse(list(directory.rglob('*.sock')))
+
     def test_named_instance(self):
         def cli(action, *args):
             args = list(args)

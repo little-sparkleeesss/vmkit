@@ -208,9 +208,11 @@ python3 vmkit.py gc --json
 
 `inspect NAME [--dir DIR] [--json]` 只读查询单个实例。JSON 返回 `name`、`image`、`status`、`pid`、`socket`、`disk` 和 `logs`（`serial`、`qemu`）。已不存在的资源路径显示为 `null`。状态记录缺失、损坏或无法确认归属时返回 125，错误写入 stderr，不输出原始状态或进程命令行。
 
-`ps` 只列当前实例目录下 `up` 的状态记录。`--json` 返回数组。`running` 表示已完成登录且进程和磁盘、串口身份匹配，不保证 guest 当前仍响应。`starting` 表示启动尚未完成，`stopped` 表示记录的进程已退出或没有 PID，`unknown` 表示状态损坏或无法确认归属。`logs` 默认读取串口启动日志，`--qemu` 改读 QEMU 日志，`--tail N` 只显示末尾 N 行。`down` 删除状态后请按启动时提示的目录直接查看保留的日志。
+`ps` 只列当前实例目录下 `up` 的状态记录。`--json` 返回数组。`running` 表示已完成登录且进程和磁盘、串口身份匹配，不保证 guest 当前仍响应。`starting` 表示启动尚未完成，`stopped` 表示进程已退出或已进入待清理阶段，`unknown` 表示状态损坏或无法确认归属。`logs` 默认读取串口启动日志，`--qemu` 改读 QEMU 日志，`--tail N` 只显示末尾 N 行。`down` 删除状态后请按启动时提示的目录直接查看保留的日志。
 
-这些命令默认使用 `logs`，可用 `--dir DIR` 指定同一个可信、仅本用户可写的目录。不要修改、移动 `NAME.vmkit.json` 或覆盖盘，不要在运行中重建 base。`up` 和 `down` 使用目录互斥锁，并发冲突时请稍后重试。`down` 依赖 Linux pidfd 和可读的 `/proc/<pid>/cmdline`，不能确认归属时会报错而非按名称清理。`down` 不用于 `launch` 创建的 VMGroup。
+这些命令默认使用 `logs`，可用 `--dir DIR` 指定同一个可信、仅本用户可写的目录。新实例的 `--dir` 及其祖先不能是符号链接。旧实例如使用了带符号链接祖先的路径，仍可用创建时的路径执行 `down`。不要修改、移动 `NAME.vmkit.json` 或覆盖盘，不要在运行中重建 base。`up` 和 `down` 使用目录互斥锁，并发冲突时请稍后重试。`down` 依赖 Linux pidfd 和可读的 `/proc/<pid>/cmdline`，不能确认归属时会报错而非按名称清理。`down` 不用于 `launch` 创建的 VMGroup。
+
+`up` 和 `launch` 在发布磁盘、串口前记录文件身份，保存 PID 后才允许子进程执行 QEMU。运行目录需要支持硬链接和 Unix socket。启动中断后，用原参数重试 `down` 或 `stop`。如果只能确认进程已停止，但资源尚未清理，`wait --for stopped` 可以成功，仍需重试 `down`。缺失日志目录不阻止清理，目录被替换或旧记录无法确认归属时则保留现场，不自动接管同名资源。
 
 ## 在其他项目中使用
 
