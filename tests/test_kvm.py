@@ -205,18 +205,18 @@ class KVMTests(unittest.TestCase):
             self.assertEqual(guest.run('/mnt/bin/app', check=True).stdout, 'new')
         self.assertTrue(all(proc.poll() is not None for proc in helpers))
 
-    def test_disk_upload(self):
+    def test_repeated_uploads(self):
         src = self.root / 'binary'
         src.write_bytes(os.urandom(65537))
         src.chmod(0o751)
         empty = self.root / 'empty'
         empty.touch()
         dest = "/tmp/a' b"
-        rc, report = self.cli(self.root / 'disk',
+        rc, report = self.cli(self.root / 'transfer',
                               '--cp', str(empty), 'alpine:' + dest,
                               '--cp', str(src), 'alpine:' + dest,
                               '--cp', str(empty), 'alpine:/tmp/empty',
-                              '--', 'sh', '-ec', 'test "$(cat /sys/block/vdb/ro)" = 1; '
+                              '--', 'sh', '-ec', 'test ! -e /dev/vdb; '
                               'test -f /tmp/empty && test ! -s /tmp/empty || exit 1; '
                               'stat -c %a "$1"; sha256sum <"$1"', 'sh', dest)
         self.assertEqual(rc, 0, report)

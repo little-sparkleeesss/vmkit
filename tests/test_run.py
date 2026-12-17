@@ -45,6 +45,26 @@ class RunTests(unittest.TestCase):
         return (b"SHELL> " + line.encode() + b"\r\n" + token + b":begin\r\n  out\r\ntext"
                 + token + b":end:" + str(self.rc).encode() + b"\r\n")
 
+    def make_guest(self):
+        return vmkit.Guest(Mock(proc=self.proc), vmkit.Console("unused"), "unused")
+
+    def assert_virtio_serial(self, cmd):
+        self.assertEqual(cmd[cmd.index("-nic") + 1], "none")
+        self.assertNotIn("-netdev", cmd)
+        self.assertTrue(any("virtio-serial" in arg for arg in cmd), cmd)
+        serial = None
+        for i, arg in enumerate(cmd[:-1]):
+            if arg == "-serial" and cmd[i + 1].startswith("unix:"):
+                serial = cmd[i + 1][len("unix:"):].split(",", 1)[0]
+        sockets = []
+        for i, arg in enumerate(cmd[:-1]):
+            if arg == "-chardev":
+                spec = cmd[i + 1]
+                if "socket" in spec and "path=" in spec:
+                    sockets.append(spec.split("path=", 1)[1].split(",", 1)[0])
+        self.assertTrue(sockets, f"expected a Unix socket file chardev: {cmd}")
+        self.assertTrue(serial is None or any(path != serial for path in sockets), cmd)
+
     def cli(self, *args):
         with patch.object(sys, "argv", ["vmkit.py", "run", "demo", "--timeout", "7", "--", *args]):
             return vmkit._cli()
@@ -59,7 +79,8 @@ class RunTests(unittest.TestCase):
         encoded = re.search(r"printf %s (\S+)", line).group(1)
         self.assertEqual(base64.b64decode(encoded).decode(), shlex.join(args) + ".")
         cmd = self.popen.call_args.args[0]
-        self.assertEqual(cmd[cmd.index("-nic") + 1], "none")
+        self.assert_virtio_serial(cmd)
+        self.assertEqual(cmd.count("-drive"), 1)
         self.assertNotIn("-daemonize", cmd)
         self.proc.wait.assert_called_once()
         self.assertEqual(list(self.root.iterdir()), [])
@@ -77,8 +98,11 @@ class RunTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index(flag) + 1], value)
         self.assertIn('-drive', cmd)
         self.assertIn('-serial', cmd)
+        self.assert_virtio_serial(cmd)
         with vmkit.vm('demo', kernel=kernel, append=args):
-            self.assertNotIn('-initrd', self.popen.call_args.args[0])
+            cmd = self.popen.call_args.args[0]
+            self.assertNotIn('-initrd', cmd)
+            self.assert_virtio_serial(cmd)
         self.assertEqual(set(self.root.iterdir()), {kernel, initrd})
 
     def test_kernel_preflight(self):
@@ -172,7 +196,13 @@ class RunTests(unittest.TestCase):
             self.assertEqual(len(self.helpers), 2)
             cmd = self.popen.call_args.args[0]
             self.assertIn('memory-backend-memfd,id=mem,size=512M,share=on', cmd)
-            self.assertEqual(cmd.count('-chardev'), 2)
+            self.assert_virtio_serial(cmd)
+            mount_chardevs = [arg for arg in cmd if arg.startswith('socket,id=fs')]
+            self.assertEqual([arg.split('id=', 1)[1].split(',', 1)[0] for arg in mount_chardevs],
+                             ['fs0', 'fs1'])
+            for i in range(2):
+                self.assertTrue(any(arg.startswith('vhost-user-fs-pci') and f'chardev=fs{i}' in arg
+                                    and f'tag=fs{i}' in arg for arg in cmd), cmd)
             self.assertEqual(list(self.root.iterdir()), [self.src])
 
     def test_mount_preflight(self):
@@ -207,60 +237,59 @@ class RunTests(unittest.TestCase):
         for helper in self.helpers:
             helper.wait.assert_called_once()
 
-    def test_disk_upload(self):
-        src, empty = self.root / 'app', self.root / 'empty'
-        data = bytes(range(256)) * 256 + b'!'
-        src.write_bytes(data)
-        src.chmod(0o751)
-        empty.touch()
-        def check_disk(*args):
-            cmd = self.popen.call_args.args[0]
-            self.assertEqual(cmd.count('-drive'), 2)
-            disk, = self.root.glob('*/uploads.raw')
-            self.assertIn(f'file={disk},if=virtio,format=raw,index=1,readonly=on', cmd)
-            content = disk.read_bytes()
-            self.assertEqual(len(content), 3 * 65536)
-            self.assertEqual(content[65536:65536 + len(data)], data)
-            self.marker = content[:32].decode()
-        self.login.side_effect = check_disk
-        with patch.object(vmkit.Guest, 'run', return_value=Mock(returncode=0, stdout='ok')) as run:
-            rc, report = self.json_run('--cp', str(src), "demo:/tmp/a'b", '--cp', str(empty), 'demo:/tmp/z')
-            self.assertEqual((rc, report['stdout']), (0, 'ok'))
-            first, second, command = [c.args[0] for c in run.call_args_list]
-            for part in (self.marker, '/sys/block/vdb/ro', 'chmod 711', shlex.quote("/tmp/a'b"),
-                         vmkit.hashlib.sha256(data).hexdigest(), 'skip=1 count=2', 'head -c 65537'):
-                self.assertIn(part, first)
-            self.assertIn('head -c 0', second)
-            self.assertIn(vmkit.hashlib.sha256(b'').hexdigest(), second)
-            self.assertEqual(command, ['test'])
-        self.assertFalse(list(self.root.rglob('uploads.raw')))
+    def test_upload_failure_and_logs(self):
+        path = self.root / "input"
+        path.write_bytes(b"x")
+        with patch.object(vmkit.Guest, "_transfer", side_effect=RuntimeError("upload failed")) as transfer:
+            rc, report = self.json_run("--cp", str(path), "demo:/tmp/in", "--", "unexpected")
+        self.assertEqual((rc, report["phase"], report["returncode"]), (125, "upload", None))
+        self.assertEqual(report["error"]["code"], "infrastructure")
+        self.assertFalse(report["ok"])
+        self.assertEqual((report["stdout"], report["collected"]), ("", []))
+        self.assertEqual(report["cleanup"], "completed")
+        transfer.assert_called_once()
+        self.send.assert_not_called()
+        self.assertEqual(set(report["logs"]), {"qemu", "serial"})
+        for value in report["logs"].values():
+            self.assertTrue(Path(value).is_file())
+        self.assertFalse(list(self.root.rglob("*.sock")))
 
-    def test_disk_failure_and_limits(self):
-        path = self.root / 'input'
-        path.write_bytes(b'x')
-        args = ('--cp', str(path), 'demo:/tmp/in')
-        with patch.object(vmkit.Guest, 'run', return_value=Mock(returncode=1)) as run:
-            rc, report = self.json_run('--upload-mode', 'disk', *args)
-            self.assertEqual((rc, report['phase'], report['returncode']), (125, 'upload', None))
-            run.assert_called_once()
-        self.assertFalse(list(self.root.rglob('uploads.raw')))
-        self.popen.reset_mock()
-        with path.open('wb') as f:
-            f.truncate(8 * 1024 * 1024)
-        self.assertEqual(self.json_run(*(args * 9))[0], 125)
-        with path.open('ab') as f:
-            f.write(b'x')
-        self.assertEqual(self.json_run(*args)[0], 125)
+    def test_upload_preflight_limit(self):
+        path = self.root / "input"
+        with path.open("wb") as f:
+            f.truncate(512 * 1024 * 1024 + 1)
+        rc, report = self.json_run("--cp", str(path), "demo:/tmp/in")
+        self.assertEqual(rc, 125)
+        self.assertEqual((report["phase"], report["returncode"], report["cleanup"]),
+                         ("upload", None, "not_needed"))
+        self.assertIn("512", report["error"]["message"])
         self.popen.assert_not_called()
+        self.overlay.assert_not_called()
 
-    def test_serial_override_and_custom_kernel(self):
-        path = self.root / 'input'
-        path.write_bytes(b'x' * 65536)
-        with patch.object(vmkit.Guest, 'put') as put:
-            for mode in [('--upload-mode', 'serial'), ('--kernel', str(path), '--append', 'console=ttyS0')]:
-                self.assertEqual(self.json_run(*mode, '--cp', str(path), 'demo:/tmp/input')[0], 0)
-                self.assertEqual(self.popen.call_args.args[0].count('-drive'), 1)
-            self.assertEqual(put.call_count, 2)
+    def test_custom_kernel_upload(self):
+        kernel = self.root / "kernel"
+        kernel.write_bytes(b"mock")
+        path = self.root / "input"
+        path.write_bytes(b"x" * 65536)
+        with patch.object(vmkit.Guest, "put") as put, \
+                patch.object(vmkit.Guest, "run", return_value=Mock(returncode=0, stdout="ok")):
+            rc, report = self.json_run("--kernel", str(kernel), "--append", "console=ttyS0",
+                                       "--cp", str(path), "demo:/tmp/input")
+        self.assertEqual((rc, report["stdout"]), (0, "ok"))
+        put.assert_called_once()
+        self.assertEqual(str(put.call_args.args[0]), str(path))
+        self.assertEqual(put.call_args.args[1], "/tmp/input")
+        cmd = self.popen.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("-kernel") + 1], str(kernel))
+        self.assertEqual(cmd[cmd.index("-append") + 1], "console=ttyS0")
+        self.assertEqual(cmd.count("-drive"), 1)
+        self.assert_virtio_serial(cmd)
+
+    def test_upload_mode_removed(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.json_run("--upload-mode", "serial")
+        self.assertEqual(raised.exception.code, 2)
+        self.popen.assert_not_called()
 
     def test_copy(self):
         app, inp = str(self.root / 'app'), str(self.root / 'in')
@@ -270,7 +299,8 @@ class RunTests(unittest.TestCase):
                 "vmkit.py", "run", "demo", "--copy", app + ":/tmp/app", "--copy", inp + ":/tmp/in",
                 "--", "/tmp/app", "/tmp/in"]):
             self.assertEqual(vmkit._cli(), 0)
-            self.assertEqual([c.args for c in put.call_args_list], [(app, "/tmp/app"), (inp, "/tmp/in")])
+            self.assertEqual([(str(c.args[0]), c.args[1]) for c in put.call_args_list],
+                             [(app, "/tmp/app"), (inp, "/tmp/in")])
             self.send.reset_mock()
             put.side_effect = RuntimeError("upload failed")
             self.assertEqual(vmkit._cli(), 125)
@@ -285,55 +315,137 @@ class RunTests(unittest.TestCase):
                 "--", "false"]):
             self.rc = 7
             self.assertEqual(vmkit._cli(), 7)
-            self.assertEqual([c.args for c in get.call_args_list], [("/tmp/a", "one"), ("/tmp/b", "two")])
+            self.assertEqual([(c.args[0], str(c.args[1])) for c in get.call_args_list],
+                             [("/tmp/a", "one"), ("/tmp/b", "two")])
             self.rc = 0
             get.side_effect = RuntimeError("collection failed")
             self.assertEqual(vmkit._cli(), 125)
             get.side_effect = vmkit.Timeout("collection timeout")
             self.assertEqual(vmkit._cli(), 124)
 
-    def test_download(self):
-        con = vmkit.Console("unused")
-        con.log = io.BytesIO()
-        guest = vmkit.Guest(Mock(proc=self.proc), con, "unused")
+    def test_put_transfer(self):
+        remote = "/tmp/a' $name"
+        for i, (data, kwargs, timeout) in enumerate([
+                (bytes(range(256)) * 7, {"timeout": 12}, 12),
+                (b"", {}, 900)]):
+            path = self.root / f"input-{i}"
+            path.write_bytes(data)
+            path.chmod(0o751)
+            seen = {}
+            def record(remote_arg, f, upload, t):
+                seen.update(remote=remote_arg, file=f, upload=upload, timeout=t,
+                            data=f.read(), readable=f.readable(), closed=f.closed)
+            guest = self.make_guest()
+            with patch.object(guest, "_transfer", side_effect=record) as transfer:
+                guest.put(path, remote, **kwargs)
+            transfer.assert_called_once()
+            self.assertTrue(seen["file"].closed)
+            self.assertFalse(seen["closed"])
+            self.assertTrue(seen["readable"])
+            self.assertEqual((seen["remote"], seen["upload"], seen["timeout"]),
+                             (remote, True, timeout))
+            self.assertEqual(seen["data"], data)
+            self.assertFalse(guest.failed or guest.upload_failed or guest.collect_failed)
+
+    def test_get_transfer(self):
         remote = "/tmp/name' $var"
-        for i, data in enumerate((b"", bytes(range(256)) * 8)):
-            dst = self.root / str(i)
-            header = f"key:file:{len(data)}:{vmkit.hashlib.sha256(data).hexdigest()}\r\n".encode()
-            frame = header + base64.encodebytes(data) + b"\r\nkey:end:0\r\n"
-            chunks = iter(frame[j:j+37] for j in range(0, len(frame), 37))
-            def drain(timeout, first_chunk):
-                self.assertIsNone(con.log)
-                self.assertTrue(first_chunk)
-                self.assertFalse(dst.exists())
-                con.buf.extend(next(chunks))
-            with patch.object(vmkit.uuid, "uuid4", return_value=Mock(hex="key")), \
-                    patch.object(con, "_drain", side_effect=drain):
-                guest.get(remote, dst)
+        for i, (data, kwargs, timeout) in enumerate([
+                (b"", {}, 900),
+                (bytes(range(256)) * 8, {"timeout": 13}, 13)]):
+            dst = self.root / f"out-{i}"
+            seen = {}
+            def record(remote_arg, f, upload, t):
+                seen.update(remote=remote_arg, file=f, upload=upload, timeout=t,
+                            writable=f.writable(), closed=f.closed,
+                            published=dst.exists(),
+                            pending=any(p.name.endswith(".part") for p in self.root.iterdir()))
+                f.write(data)
+            guest = self.make_guest()
+            with patch.object(guest, "_transfer", side_effect=record) as transfer:
+                guest.get(remote, dst, **kwargs)
+            transfer.assert_called_once()
+            self.assertTrue(seen["file"].closed)
+            self.assertFalse(seen["closed"])
+            self.assertTrue(seen["writable"])
+            self.assertFalse(seen["published"])
+            self.assertTrue(seen["pending"])
+            self.assertEqual((seen["remote"], seen["upload"], seen["timeout"]),
+                             (remote, False, timeout))
             self.assertEqual(dst.read_bytes(), data)
             self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(con.log.getvalue(), b"")
-            cmd = self.send.call_args.args[0]
-            script = base64.b64decode(re.search(r"printf %s (\S+)", cmd).group(1)).decode()
-            self.assertIn(shlex.quote(remote), script)
+            self.assertFalse(guest.failed or guest.upload_failed or guest.collect_failed)
 
-    def test_download_failures(self):
-        con = vmkit.Console("unused")
-        guest = vmkit.Guest(Mock(proc=self.proc), con, "unused")
+    def test_transfer_validation(self):
+        path = self.root / "input"
+        path.write_bytes(b"data")
+        directory = self.root / "dir"
+        directory.mkdir()
+        guest = self.make_guest()
+        invalid = [
+            (guest.put, (path, "relative")),
+            (guest.put, (path, "/tmp/")),
+            (guest.put, (path, "/tmp/with\0nul")),
+            (guest.put, (self.root / "missing", "/tmp/out")),
+            (guest.put, (directory, "/tmp/out")),
+            (guest.get, ("relative", self.root / "out")),
+            (guest.get, ("/tmp/", self.root / "out")),
+            (guest.get, ("/tmp/with\0nul", self.root / "out")),
+        ]
+        for method, args in invalid:
+            with self.subTest(method=method.__name__, args=args):
+                with patch.object(guest, "_transfer") as transfer:
+                    with self.assertRaises(ValueError):
+                        method(*args)
+                    transfer.assert_not_called()
+        for timeout in (0, -1, float("inf"), float("nan")):
+            for method, args in ((guest.put, (path, "/tmp/out")),
+                                 (guest.get, ("/tmp/in", self.root / "out"))):
+                with self.subTest(timeout=timeout, method=method.__name__):
+                    with patch.object(guest, "_transfer") as transfer:
+                        with self.assertRaises(ValueError):
+                            method(*args, timeout=timeout)
+                        transfer.assert_not_called()
+
+    def test_transfer_failures(self):
+        path = self.root / "input"
+        path.write_bytes(b"payload")
+        guest = self.make_guest()
+        seen = {}
+        def fail(remote, f, upload, timeout):
+            seen.update(file=f, upload=upload)
+            raise RuntimeError("transfer failed")
+        with patch.object(guest, "_transfer", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "transfer failed"):
+                guest.put(path, "/tmp/out")
+        self.assertTrue(seen["file"].closed)
+        self.assertTrue(seen["upload"])
+        self.assertTrue(guest.upload_failed and guest.failed)
+        self.assertFalse(guest.collect_failed)
+
+        guest = self.make_guest()
         dst = self.root / "out"
-        header = b"key:file:1:" + b"0" * 64 + b"\n"
-        for frame in (b"key:end:1\n", b"x" * 8193, header.replace(b":1:", b":8388609:"),
-                      header + b"!NOTDATA\n", header + b"QQ==\nkey:end:0\n", header + b"QUI=\n"):
-            con.buf = bytearray(frame)
-            with patch.object(vmkit.uuid, "uuid4", return_value=Mock(hex="key")):
-                with self.assertRaises((RuntimeError, ValueError)) as raised:
-                    guest.get("/tmp/in", dst)
-                self.assertNotIn("NOTDATA", str(raised.exception))
-                self.assertEqual(list(self.root.iterdir()), [])
-        with patch("vmkit.time.monotonic", side_effect=[0, 2]):
+        seen = {}
+        def partial(remote, f, upload, timeout):
+            seen.update(file=f, upload=upload)
+            f.write(b"partial")
+            raise vmkit.Timeout("transfer timeout")
+        with patch.object(guest, "_transfer", side_effect=partial):
             with self.assertRaises(vmkit.Timeout):
-                guest.get("/tmp/in", dst, timeout=1)
-        self.assertEqual(list(self.root.iterdir()), [])
+                guest.get("/tmp/in", dst)
+        self.assertTrue(seen["file"].closed)
+        self.assertFalse(seen["upload"])
+        self.assertFalse(dst.exists())
+        self.assertFalse(any(p.name.endswith(".part") for p in self.root.iterdir()))
+        self.assertTrue(guest.collect_failed and guest.failed)
+        self.assertFalse(guest.upload_failed)
+
+        existing = self.root / "existing"
+        existing.write_bytes(b"keep")
+        with patch.object(guest, "_transfer") as transfer:
+            with self.assertRaises((OSError, ValueError)):
+                guest.get("/tmp/in", existing)
+            transfer.assert_not_called()
+        self.assertEqual(existing.read_bytes(), b"keep")
 
     def test_no_overwrite(self):
         existing = self.root / "existing"
@@ -353,51 +465,16 @@ class RunTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"keep")
         self.assertFalse(list(self.root.glob("*.part")))
 
-    def test_binary_upload(self):
-        path = self.root / "input"
-        remote = "/tmp/a' $name"
-        data = bytes(range(256)) * 7
-        path.write_bytes(data)
-        path.chmod(0o751)
-        con = vmkit.Console("unused")
-        guest = vmkit.Guest(Mock(proc=self.proc), con, "unused")
-        sent = []
-        def drain(timeout, first_chunk):
-            self.assertTrue(first_chunk)
-            line = self.send.call_args.args[0]
-            con.buf.extend(b"key:end:0\r\n" if line == "." else b"key:ack\r\n")
-        with patch.object(vmkit.uuid, "uuid4", return_value=Mock(hex="key")), \
-                patch.object(con, "send", side_effect=sent.append), patch.object(con, "_drain", side_effect=drain):
-            guest.put(path, remote)
-            self.assertEqual(base64.b64decode(b"".join(sent)), data)
-            cmd = self.send.call_args_list[0].args[0]
-            script = base64.b64decode(re.search(r"printf %s (\S+)", cmd).group(1)).decode()
-            self.assertIn(shlex.quote(remote), script)
-            self.assertIn("chmod 711", script)
-            self.assertIn(vmkit.hashlib.sha256(data).hexdigest(), script)
-            sent.clear()
-            path.write_bytes(b"")
-            guest.put(path, remote)
-            self.assertEqual(sent, [])
-
-    def test_upload_failures(self):
-        path = self.root / "input"
-        path.touch()
-        con = vmkit.Console("unused")
-        guest = vmkit.Guest(Mock(proc=self.proc), con, "unused")
-        with patch.object(vmkit.uuid, "uuid4", return_value=Mock(hex="key")):
-            con.buf.extend(b"key:ack\r\nkey:end:1\r\n")
-            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
-                guest.put(path, "/tmp/out")
-            with patch("vmkit.time.monotonic", side_effect=[0, 2]):
-                with self.assertRaises(vmkit.Timeout):
-                    guest.put(path, "/tmp/out", timeout=1)
-        with self.assertRaises(ValueError):
-            guest.put(path, "relative")
+    def test_upload_size_limit(self):
+        path = self.root / "large"
         with path.open("wb") as f:
-            f.truncate(8 * 1024 * 1024 + 1)
-        with self.assertRaisesRegex(ValueError, "8 MiB"):
-            guest.put(path, "/tmp/out")
+            f.truncate(512 * 1024 * 1024 + 1)
+        guest = self.make_guest()
+        with patch.object(guest, "_transfer") as transfer:
+            with self.assertRaisesRegex(ValueError, r"512\s*MiB"):
+                guest.put(path, "/tmp/large")
+            transfer.assert_not_called()
+        self.assertTrue(guest.upload_failed and guest.failed)
 
     def test_nonzero(self):
         self.rc = 127

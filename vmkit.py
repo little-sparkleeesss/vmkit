@@ -623,6 +623,18 @@ def _new_artifact(local):
         os.close(fd)
 
 
+def _check_upload(st):
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 512 * 1024**2:
+        raise ValueError('expected a regular file <= 512 MiB')
+
+
+def _check_transfer(remote, timeout):
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('expected a positive finite timeout')
+    if not remote.startswith('/') or remote.endswith('/') or '\0' in remote:
+        raise ValueError('expected an absolute guest file path')
+
+
 class Guest:
     """由 vm() 提供的临时 guest. 串口将 stdout 和 stderr 合并为文本."""
 
@@ -635,143 +647,157 @@ class Guest:
         self.collect_failed = False
 
     def get(self, remote: str, local, timeout: float = 900):
-        """从 guest 收集普通文件, 校验后才发布到未占用的本地路径."""
+        """Publish a new local file only after verifying the guest's digest."""
         try:
-            if not math.isfinite(timeout) or timeout <= 0:
-                raise ValueError("expected a positive finite timeout")
-            if not remote.startswith("/") or remote.endswith("/") or "\0" in remote:
-                raise ValueError("expected an absolute guest file path")
+            _check_transfer(remote, timeout)
             with _new_artifact(local) as out:
-                self._download(remote, out, timeout)
+                self._transfer(remote, out, False, timeout)
         except BaseException:
             self.failed = self.collect_failed = True
             raise
 
-    def _download(self, remote, out, timeout):
-        limit = 8 * 1024 * 1024
-        token = uuid.uuid4().hex
-        script = (
-            f'set -e; src={shlex.quote(remote)}; test -f "$src"; test ! -L "$src"; '
-            f'n=$(stat -c %s "$src"); test "$n" -le {limit}; sum=$(sha256sum <"$src"); '
-            f'printf "\\n{token}:file:%s:%s\\n" "$n" "${{sum%% *}}"; base64 <"$src"'
-        )
-        encoded = base64.b64encode(script.encode()).decode()
-        command = (f'v=$(printf %s {encoded} | base64 -d) && sh -c "$v"; '
-                   f"printf '\\n%s:end:%d\\n' {token} $?")
-        if len(command) >= 4096:
-            raise ValueError("guest path exceeds serial line limit")
-        con = self.console
-        deadline = time.monotonic() + timeout
-        header = re.compile(token.encode() + rb":file:(\d{1,8}):([0-9a-f]{64})")
-        trailer = token.encode() + b":end:"
-        size = None
-        digest = hashlib.sha256()
-        received = 0
-        # 只解析有界的 base64 行. 不记录文件内容或将其附加到异常尾部.
-        log, con.log = con.log, None
-        try:
-            con.sendline(command)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise Timeout(f"collection of {remote!r} timed out after {timeout}s")
-                pos = con.buf.find(b"\n")
-                if pos > 8192 or pos < 0 and len(con.buf) > 8192:
-                    raise RuntimeError("oversized serial collection frame")
-                if pos < 0:
-                    _check_startup(self.machine, "collect")
-                    con._drain(min(0.5, remaining), first_chunk=True)
-                    continue
-                line = bytes(con.buf[:pos]).rstrip(b"\r")
-                del con.buf[:pos + 1]
-                if line.startswith(trailer):
-                    if line != trailer + b"0" or size is None:
-                        raise RuntimeError(f"cannot collect {remote!r}: expected a readable regular file <= 8 MiB")
-                    if received != size or digest.hexdigest().encode() != expected:
-                        raise RuntimeError("collection size or SHA-256 mismatch")
-                    return
-                if size is None:
-                    match = header.fullmatch(line)
-                    if match:
-                        size, expected = int(match[1]), match[2]
-                        if size > limit:
-                            raise RuntimeError("collection exceeds 8 MiB")
-                    continue
-                data = base64.b64decode(line, validate=True)
-                received += len(data)
-                if received > size:
-                    raise RuntimeError("collection exceeds declared size")
-                out.write(data)
-                digest.update(data)
-        finally:
-            con.log = log
-
     def put(self, local, remote: str, timeout: float = 900):
-        """通过串口上传单个普通文件, 校验 SHA-256 后替换目标文件."""
         try:
-            if not math.isfinite(timeout) or timeout <= 0:
-                raise ValueError("expected a positive finite timeout")
-            if not remote.startswith("/") or remote.endswith("/") or "\0" in remote:
-                raise ValueError("expected an absolute guest file path")
+            _check_transfer(remote, timeout)
             if not os.path.isfile(local):
-                raise ValueError(f"not a regular file: {local}")
-            limit = 8 * 1024 * 1024
-            with open(local, "rb") as f:
-                info = os.fstat(f.fileno())
-                data = f.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError("serial upload exceeds 8 MiB")
-            mode = 0o600 | (info.st_mode & 0o111)
-            self._upload(data, remote, mode, timeout)
+                raise ValueError(f'not a regular file: {local}')
+            with open(local, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as src:
+                _check_upload(os.fstat(src.fileno()))
+                self._transfer(remote, src, True, timeout)
         except BaseException:
-            self.upload_failed = True
-            self.failed = True
+            self.failed = self.upload_failed = True
             raise
 
-    def _upload(self, data, remote, mode, timeout):
-        con = self.console
+    def _transfer(self, remote, file, upload, timeout):
         deadline = time.monotonic() + timeout
         token = uuid.uuid4().hex
-        digest = hashlib.sha256(data).hexdigest()
-        # 每行等接收确认, 不超过 tty 缓冲. 准备就绪后才发送数据, 避免回显.
-        script = (
-            f'set -e; dst={shlex.quote(remote)}; test ! -d "$dst"; '
-            'tmp=$(mktemp "${dst}.XXXXXX"); old=$(stty -g); '
-            'trap \'stty "$old"; rm -f "$tmp"\' EXIT; stty -echo; '
-            f'printf "{token}:ack\\n"; '
-            '{ while IFS= read -r line; do [ "$line" = . ] && break; '
-            f'printf "%s\\n" "$line"; printf "{token}:ack\\n" >&2; done; }} | base64 -d >"$tmp"; '
-            f'sum=$(sha256sum <"$tmp"); test "${{sum%% *}}" = {digest}; '
-            f'chmod {mode:o} "$tmp"; mv -f "$tmp" "$dst"'
-        )
-        encoded = base64.b64encode(script.encode()).decode()
-        line = (f'v=$(printf %s {encoded} | base64 -d) && sh -c "$v"; '
-                f"printf '%s:end:%d\\n' {token} $?")
-        if len(line) >= 4096:
-            raise ValueError("guest path exceeds serial line limit")
-        marker = re.compile(token.encode() + rb":(ack|end:(\d+))\r?\n")
+        con = self.console
+        path = os.path.join(self.log_dir, 'transfer.sock')
+        if self.machine is None:
+            instance = _Instance(os.path.basename(con.sock_path)[:-5], self.log_dir)
+            info = instance.read()
+            path = instance._transfer_socket(info)
+            if not path:
+                raise RuntimeError('no Virtio Serial port; recreate the instance with up')
+            if info['socket'] != VMGroup._identity(instance.sock, stat.S_IFSOCK):
+                raise RuntimeError('instance socket ownership changed')
 
-        def wait(done=False):
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise Timeout(f"upload to {remote!r} timed out after {timeout}s")
-                _check_startup(self.machine, "upload")
+        def remaining():
+            _check_startup(self.machine, 'transfer')
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Timeout('Virtio Serial transfer timed out')
+            return left
+
+        # The guest opens the data port inside the watchdog, not in its parent.
+        # Only short control messages go over ttyS0, never file data.
+        script = (
+            f'set -e; path={shlex.quote(remote)}; tag={token}; '
+            'for dev in /sys/class/virtio-ports/*; do '
+            'if [ "$(cat "$dev/name" 2>/dev/null)" = vmkit.transfer ]; then '
+            'port=/dev/${dev##*/}; break; fi; done; '
+            'test -c "${port:-}" || exit 42; '
+        )
+        digest = hashlib.sha256()
+        if upload:
+            st = os.fstat(file.fileno())
+            size = st.st_size
+            while chunk := file.read(65536):
+                remaining()
+                digest.update(chunk)
+                if file.tell() > size:
+                    raise ValueError('upload source changed')
+            file.seek(0)
+            script += (
+                'test ! -d "$path"; tmp=$(mktemp "${path}.XXXXXX"); '
+                'trap \'rm -f "$tmp"\' EXIT; '
+                'exec 3<"$port"; printf "%s:ready\\n" "$tag"; '
+                f'head -c {size} <&3 >"$tmp"; test "$(stat -c%s "$tmp")" = {size}; '
+                f'sum=$(sha256sum <"$tmp"); test "${{sum%% *}}" = {digest.hexdigest()}; '
+                f'chmod {0o600 | (st.st_mode & 0o111):o} "$tmp"; mv -f "$tmp" "$path"'
+            )
+        else:
+            script += (
+                'test -f "$path"; test ! -L "$path"; n=$(stat -c%s "$path"); '
+                'test "$n" -le 268435456; sum=$(sha256sum <"$path"); '
+                'printf "%s:ready:%s:%s\\n" "$tag" "$n" "${sum%% *}"; '
+                'exec head -c "$n" "$path" >"$port"'
+            )
+        encoded = base64.b64encode(script.encode()).decode()
+        line = (f'v=$(printf %s {encoded} | base64 -d) && timeout -s KILL {math.ceil(remaining())} sh -c "$v"; '
+                f"printf '\\n%s:end:%d\\n' {token} $?")
+        if len(line) >= 4096:
+            raise ValueError('guest path exceeds serial line limit')
+        marker = re.compile(token.encode() + rb':(?:ready(?::(\d{1,10}):([0-9a-f]{64}))?|end:(\d+))\r?\n')
+        done = False
+        ready = False
+        left = size if upload else 0
+        pending = b''
+
+        @contextmanager
+        def transfer_session():
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as data:
+                data.settimeout(min(5, remaining()))
+                data.connect(path)
+                data.setblocking(False)
+                con.sendline(line)
+                try:
+                    yield data
+                except BaseException:
+                    # A blocked guest writer may not notice a closed host socket.
+                    if not done:
+                        try:
+                            con.send(b'\x03')
+                        except OSError:
+                            pass
+                    raise
+
+        with transfer_session() as data:
+            while not done or left:
                 match = marker.search(bytes(con.buf))
                 if match:
                     del con.buf[:match.end()]
-                    if match.group(2) != (b"0" if done else None):
-                        raise RuntimeError(f"upload to {remote!r} failed (transfer or SHA-256 check); see serial.log")
-                    return
-                con._drain(min(0.5, remaining), first_chunk=True)
-
-        con.sendline(line)
-        wait()
-        for offset in range(0, len(data), 1536):
-            con.send(base64.b64encode(data[offset:offset + 1536]) + b"\n")
-            wait()
-        con.sendline(".")
-        wait(done=True)
+                    if match[3] is not None:
+                        done = True
+                        if match[3] == b'42':
+                            raise RuntimeError('missing vmkit.transfer port; check CONFIG_VIRTIO_CONSOLE and virtio_console')
+                        if match[3] == b'137':
+                            raise Timeout('guest transfer watchdog expired')
+                        if match[3] != b'0' or not ready or (upload and left):
+                            raise RuntimeError('guest file transfer failed; check path, permissions, size and SHA-256')
+                    else:
+                        if ready or upload != (match[1] is None):
+                            raise RuntimeError('invalid transfer header')
+                        ready = True
+                        if not upload:
+                            left, expected = int(match[1]), match[2]
+                            if left > 256 * 1024**2:
+                                raise ValueError('download exceeds 256 MiB')
+                    continue
+                if len(con.buf) > 65536:
+                    raise RuntimeError('excessive transfer control output')
+                readers, writers = [con.s], []
+                if ready and left:
+                    (writers if upload else readers).append(data)
+                r, w, _ = select.select(readers, writers, [], min(remaining(), 0.25))
+                if con.s in r and not con._drain(0.1, first_chunk=True):
+                    raise RuntimeError('control serial disconnected')
+                if data in w:
+                    pending = pending or file.read(min(left, 65536))
+                    if not pending:
+                        raise RuntimeError('upload source truncated')
+                    count = data.send(pending)
+                    pending = pending[count:]
+                    left -= count
+                if data in r:
+                    chunk = data.recv(min(left, 65536))
+                    if not chunk:
+                        raise RuntimeError('transfer port disconnected')
+                    file.write(chunk)
+                    digest.update(chunk)
+                    left -= len(chunk)
+            if not upload and digest.hexdigest().encode() != expected:
+                raise RuntimeError('download SHA-256 mismatch')
 
     def run(self, command, timeout: float = 30, check: bool = False):
         """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
@@ -828,67 +854,11 @@ def _stop_foreground(machine):
             machine.logf.close()
 
 
-class _RunUploads:
-    block = 65536
-
-    def __init__(self, copies, mode, kernel):
-        self.files = []
-        total = 0
-        for local, remote in copies:
-            if not remote.startswith('/') or remote.endswith('/') or '\0' in remote:
-                raise ValueError('expected an absolute guest file path')
-            st = os.stat(local)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > 8 * 1024 * 1024:
-                raise ValueError(f'expected a regular file <= 8 MiB: {local}')
-            total += st.st_size
-            if total > 64 * 1024 * 1024:
-                raise ValueError('combined uploads exceed 64 MiB')
-            self.files.append((local, remote, st.st_size))
-        self.disk = bool(copies) and (mode == 'disk' or (mode == 'auto' and kernel is None and total >= self.block))
-        self.marker = uuid.uuid4().hex if self.disk else None
-        self.entries = []
-
-    def pack(self, path):
-        with open(path, 'xb') as out:
-            out.write(self.marker.encode().ljust(self.block, b'\0'))
-            for local, remote, size in self.files:
-                with open(local, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as src:
-                    st = os.fstat(src.fileno())
-                    if not stat.S_ISREG(st.st_mode) or st.st_size != size:
-                        raise ValueError(f'upload source changed: {local}')
-                    data = src.read(size + 1)
-                    if len(data) != size:
-                        raise ValueError(f'upload source changed: {local}')
-                self.entries.append((remote, out.tell() // self.block, size,
-                                     hashlib.sha256(data).hexdigest(), 0o600 | (st.st_mode & 0o111)))
-                out.write(data)
-                out.write(b'\0' * (-size % self.block))
-
-    def deliver(self, guest, signals):
-        if not self.disk:
-            for local, remote, _ in self.files:
-                guest.put(local, remote)
-                signals.check()
-            return
-        try:
-            for remote, offset, size, digest, mode in self.entries:
-                count = (size + self.block - 1) // self.block
-                script = (
-                    'set -e; test "$(cat /sys/block/vdb/ro)" = 1; '
-                    f'test "$(dd if=/dev/vdb bs=32 count=1 2>/dev/null)" = {self.marker}; '
-                    f'dst={shlex.quote(remote)}; test ! -d "$dst"; '
-                    'tmp=$(mktemp "${dst}.XXXXXX"); trap \'rm -f "$tmp"\' EXIT; '
-                    f'dd if=/dev/vdb bs={self.block} skip={offset} count={count} 2>/dev/null '
-                    f'| head -c {size} >"$tmp"; test "$(stat -c %s "$tmp")" = {size}; '
-                    f'sum=$(sha256sum <"$tmp"); test "${{sum%% *}}" = {digest}; '
-                    f'chmod {mode:o} "$tmp"; mv -f "$tmp" "$dst"'
-                )
-                if guest.run(script, timeout=900).returncode:
-                    raise RuntimeError(f'disk upload to {remote!r} failed; check read-only vdb, marker, size and SHA-256')
-                signals.check()
-        except BaseException:
-            guest.failed = guest.upload_failed = True
-            raise
+def _transfer_args(directory):
+    path = os.path.join(directory, 'transfer.sock').replace(',', ',,')
+    return ['-device', 'virtio-serial-pci',
+            '-chardev', f'socket,id=transfer,path={path},server=on,wait=off',
+            '-device', 'virtserialport,chardev=transfer,name=vmkit.transfer']
 
 
 def _kernel_args(kernel, initrd, append):
@@ -993,7 +963,7 @@ def _mount_shares(guest):
 
 @contextmanager
 def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, mounts=(), _report=None, _signals=None,
-       _node=None, _uploads=None):
+       _node=None):
     """使用只读 base 及临时覆盖盘, 不启用默认网卡. 异常或命令失败时保留日志."""
     spec = load_image(image)
     if spec["transport"] != "serial":
@@ -1010,17 +980,12 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, mount
     machine._run_signals = _signals
     phase = "overlay"
     success = False
-    upload_path = os.path.join(directory, 'uploads.raw')
+    machine.extra += _transfer_args(directory)
     shares = ExitStack()
     try:
         if mounts:
             phase = 'mount'
             _start_shares(machine, directory, mounts, shares)
-            phase = 'overlay'
-        if _uploads and _uploads.disk:
-            phase = 'upload'
-            _uploads.pack(upload_path)
-            machine.disks.append(dict(path=upload_path, format='raw', index=1, extra='readonly=on'))
             phase = 'overlay'
         create_overlay(spec["disk"], disk, backing_format=spec["format"])
         if _signals:
@@ -1051,20 +1016,13 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, mount
         raise
     finally:
         try:
-            try:
-                with shares:
-                    _stop_foreground(machine)
-            finally:
-                if _uploads and _uploads.disk:
-                    try:
-                        os.unlink(upload_path)
-                    except FileNotFoundError:
-                        pass
+            with shares:
+                _stop_foreground(machine)
             if success:
                 shutil.rmtree(directory)
             else:
                 share_sockets = [os.path.join(directory, tag + '.sock') for _, tag, _ in getattr(machine, '_shares', ())]
-                for path in (disk, sock, *share_sockets):
+                for path in (disk, sock, os.path.join(directory, 'transfer.sock'), *share_sockets):
                     try:
                         os.unlink(path)
                     except FileNotFoundError:
@@ -2065,19 +2023,22 @@ class _RunSignals:
 
 
 def _run_cli(image, argv, timeout, copies=(), collects=(), as_json=False, *, kernel=None, initrd=None,
-             append=None, upload_mode='auto', mounts=()):
+             append=None, mounts=()):
     report = dict(ok=False, phase="image", returncode=None, stdout="", error=None,
                   cleanup="not_needed", logs={}, collected=[])
     try:
         report['phase'] = 'upload'
-        uploads = _RunUploads(copies, upload_mode, kernel)
+        for local, _ in copies:
+            _check_upload(os.stat(local))
         report['phase'] = 'image'
         with _RunSignals() as signals, vm(image, kernel=kernel, initrd=initrd, append=append,
                                          _report=report if as_json else None, _signals=signals,
-                                         _uploads=uploads, mounts=mounts) as guest:
+                                         mounts=mounts) as guest:
             signals.check()
             report["phase"] = "upload"
-            uploads.deliver(guest, signals)
+            for local, remote in copies:
+                guest.put(local, remote)
+                signals.check()
             report["phase"] = "command"
             result = guest.run(argv, timeout=timeout)
             report.update(returncode=result.returncode, stdout=result.stdout)
@@ -2197,6 +2158,7 @@ class _Instance:
                 return 'invalid identity'
         with self._log_directory(info):
             pass
+        self._transfer_socket(info)
         # 在删除任一文件前先验证全部剩余资源. QEMU 退出时可能已删除串口.
         for path, key, kind in ((self.disk, 'disk', stat.S_IFREG), (self.sock, 'socket', stat.S_IFSOCK)):
             try:
@@ -2206,7 +2168,22 @@ class _Instance:
                 pass
         return None
 
+    def _transfer_socket(self, info):
+        if info.get('transfer') is None:
+            return None
+        with self._log_directory(info):
+            path = os.path.join(info['logs'], 'transfer.sock')
+            try:
+                if VMGroup._identity(path, stat.S_IFSOCK) != info['transfer']:
+                    raise RuntimeError('transfer socket ownership changed')
+            except FileNotFoundError:
+                return None
+            return path
+
     def _cleanup(self, info):
+        transfer = self._transfer_socket(info)
+        if transfer:
+            os.unlink(transfer)
         for path, key, kind in ((self.sock, 'socket', stat.S_IFSOCK), (self.disk, 'disk', stat.S_IFREG)):
             try:
                 if VMGroup._identity(path, kind) != info[key]:
@@ -2231,7 +2208,7 @@ class _Instance:
                         uuid=str(uuid.uuid4()), pid=None, socket=None, disk=None, ready=False, rebootable=True)
             machine = QemuVM(self.name, serial_sock=self.sock, mem=spec['memory'], smp=spec['cpus'],
                              disks=[{'path': self.disk, 'format': 'qcow2'}], no_reboot=False,
-                             extra=['-nic', 'none', '-uuid', info['uuid']],
+                             extra=['-nic', 'none', '-uuid', info['uuid'], *_transfer_args(logs)],
                              log_path=os.path.join(logs, 'qemu.log'))
             machine._run_signals = signals
             _save_state(self.state, info)
@@ -2264,6 +2241,7 @@ class _Instance:
                     con.close()
                 if info['socket'] != VMGroup._identity(self.sock, stat.S_IFSOCK):
                     raise RuntimeError(f'ownership changed: {self.sock}')
+                info['transfer'] = VMGroup._identity(os.path.join(logs, 'transfer.sock'), stat.S_IFSOCK)
                 info['ready'] = True
                 _save_state(self.state, info)
                 if signals:
@@ -2628,17 +2606,15 @@ def _cli() -> int:
     rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [-v HOST:/PATH:ro]... [--cp SRC DST]... [--kernel FILE [--initrd FILE] --append CMDLINE] [--timeout N] -- COMMAND [ARG ...]")
     rp.add_argument('-v', dest='mounts', type=_mount_spec, action='append', default=[], metavar='HOST:/PATH:ro',
                     help='通过 VirtioFS 只读共享目录, 必须指定 :ro, 可重复')
-    rp.add_argument('--upload-mode', choices=('auto', 'serial', 'disk'), default='auto',
-                    help='上传方式: auto 默认在无自定义内核且合计至少 64 KiB 时使用只读数据盘')
     rp.add_argument('--kernel', help='从宿主机内核文件直接启动, 需显式指定 --append')
     rp.add_argument('--initrd', help='可选的宿主机 initramfs 文件, 需 --kernel')
     rp.add_argument('--append', help='完整内核命令行, 指定实际 root 和 console=ttyS0')
     rp.add_argument('--cp', nargs=2, action='append', default=[], metavar=('SRC', 'DST'),
                     help='一端为 IMAGE:/PATH, 执行前上传或执行后下载, 可重复')
     rp.add_argument("--copy", type=_copy_spec, action="append", default=[], metavar="LOCAL:/PATH",
-                    help="测试前上传普通文件到 guest 绝对路径, 可重复, 每个文件最多 8 MiB")
+                    help="测试前上传普通文件到 guest 绝对路径, 可重复, 每个文件最多 512 MiB")
     rp.add_argument("--collect", type=_collect_spec, action="append", default=[], metavar="/PATH:LOCAL",
-                    help="命令结束后收集普通文件至新路径, 可重复, 每个文件最多 8 MiB")
+                    help="命令结束后收集普通文件至新路径, 可重复, 每个文件最多 256 MiB")
     rp.add_argument("--json", action="store_true", help="输出一个 JSON 对象, 区分 guest 返回码与运行错误")
     rp.add_argument("image")
     rp.add_argument("--timeout", type=float, default=30, help="命令超时秒数, 默认 30")
@@ -2733,8 +2709,6 @@ def _cli() -> int:
         boot = {key: getattr(ns, key) for key in ('kernel', 'initrd', 'append') if getattr(ns, key) is not None}
         if ns.mounts:
             boot['mounts'] = ns.mounts
-        if ns.upload_mode != 'auto':
-            boot['upload_mode'] = ns.upload_mode
         return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json, **boot)
 
     ns = ap.parse_args(argv)

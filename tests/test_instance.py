@@ -41,6 +41,7 @@ class InstanceTests(unittest.TestCase):
 
     def start(self, *args, **kwargs):
         self.sock.touch()
+        (Path(json.loads(self.state.read_text())['logs']) / 'transfer.sock').touch()
         return self.proc
 
     def cli(self, action, name='dev'):
