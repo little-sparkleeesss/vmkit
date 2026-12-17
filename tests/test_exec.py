@@ -85,9 +85,30 @@ class ExecTests(unittest.TestCase):
     def test_serial_timeout(self, login, console):
         for args in [(), ("--check",)]:
             console.reset_mock()
-            with self.assertRaises(vmkit.Timeout):
-                self.cli(*args, "sock", "true")
+            with patch.object(sys, 'stderr', io.StringIO()):
+                self.assertEqual(self.cli(*args, 'sock', 'true'), (124, ''))
             console.return_value.close.assert_called_once_with()
+
+
+    @patch.object(vmkit, '_exec_serial', return_value=('ok', 0))
+    def test_dispatch(self, serial):
+        for args in [('cmd', '--'), ('--dir',), ('--timeout',)]:
+            self.assertEqual(self.cli('a.sock', *args)[0], 0)
+            serial.assert_called_with('a.sock', args[0])
+        serial.reset_mock()
+        with patch.object(sys, 'stderr', io.StringIO()):
+            for arg, rc in [('--help', 0), ('-h', 0), ('--dir=tmp', 2), ('--timeout=3', 2)]:
+                with self.assertRaises(SystemExit) as exc:
+                    self.cli('dev', arg)
+                self.assertEqual(exc.exception.code, rc)
+        serial.assert_not_called()
+
+    @patch.object(vmkit, 'SshConsole')
+    def test_ssh_errors(self, ssh):
+        with patch.object(sys, 'stderr', io.StringIO()):
+            for error, rc in [(OSError('ssh'), 125), (vmkit.Timeout('ssh'), 124)]:
+                ssh.return_value.run.side_effect = error
+                self.assertEqual(self.cli('--ssh', 'host', 'true'), (rc, ''))
 
 
 if __name__ == "__main__":

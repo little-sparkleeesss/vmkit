@@ -2719,19 +2719,33 @@ def _cp_cli(ns, parser):
         return 124 if isinstance(error, Timeout) else 125
 
 
+def _compat_exec(target, command, *, check=False, ssh=None):
+    try:
+        if ssh is None:
+            out, rc = _exec_serial(target, command)
+        else:
+            out, rc = SshConsole(target, port=22 if ssh.port is None else ssh.port,
+                                 user='root' if ssh.user is None else ssh.user, keyfile=ssh.key,
+                                 strict_host_checking=not ssh.insecure).run(command)
+        print(out)
+        print(f'[rc={rc}]')
+        return rc if check else 0
+    except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        _diagnostic(f'exec {target}: {error}')
+        return 124 if isinstance(error, Timeout) else 125
+
+
 def _named_exec(argv):
     import argparse
     parser = argparse.ArgumentParser(prog='vmkit exec', usage='vmkit exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]')
     parser.add_argument('name')
     parser.add_argument('--dir', default='logs')
     parser.add_argument('--timeout', type=float, default=30)
-    if '--' not in argv:
-        parser.error('expected -- COMMAND [ARG ...]')
-    split = argv.index('--')
+    split = argv.index('--') if '--' in argv else len(argv)
     ns = parser.parse_args(argv[:split])
     if not _valid_instance(ns.name):
         parser.error('invalid instance name')
-    if split + 1 == len(argv):
+    if split + 1 >= len(argv):
         parser.error('expected -- COMMAND [ARG ...]')
     if not math.isfinite(ns.timeout) or ns.timeout <= 0:
         parser.error('--timeout must be positive and finite')
@@ -2749,19 +2763,19 @@ def _cli() -> int:
     import argparse, json
     argv = sys.argv[1:]
 
-    if (argv[:1] == ['exec'] and len(argv) >= 3 and not argv[1].startswith('--')
-            and ('--' in argv[2:] or argv[2] in ('--dir', '--timeout'))):
-        return _named_exec(argv[1:])
-
-    # 向后兼容快路径:python3 vmkit.py exec <sock> '<cmd>' (串口)
-    if (len(argv) >= 2 and argv[0] == "exec" and not argv[1].startswith("--")
-            and argv[1] != "-h" and "--check" not in argv[2:]):
+    if argv[:1] == ['exec'] and len(argv) >= 2 and not argv[1].startswith('-'):
         if len(argv) < 3:
             print("用法: vmkit.py exec <sock> '<cmd>'", file=sys.stderr)
             return 2
-        out, rc = _exec_serial(argv[1], argv[2])
-        print(out); print(f"[rc={rc}]")
-        return 0
+        # Only inspect the first token after NAME, never guest command arguments.
+        # A bare --dir/--timeout can itself be the legacy command string.
+        first = argv[2]
+        if (first == '--' or first.startswith(('--dir=', '--timeout='))
+                or (first in ('--dir', '--timeout') and len(argv) > 3 and argv[3] != '--check')
+                or (first in ('-h', '--help') and _valid_instance(argv[1]))):
+            return _named_exec(argv[1:])
+        if '--check' not in argv[2:]:
+            return _compat_exec(argv[1], first)
 
     ap = argparse.ArgumentParser(
         prog="vmkit", formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -3077,17 +3091,9 @@ def _cli() -> int:
         return 0
 
     if ns.cmd == "exec":
-        if ns.ssh:
-            s = SshConsole(ns.target, port=22 if ns.port is None else ns.port,
-                           user="root" if ns.user is None else ns.user, keyfile=ns.key,
-                           strict_host_checking=not ns.insecure)
-            out, rc = s.run(ns.command)
-        else:
-            if ns.port is not None or ns.user is not None or ns.key is not None or ns.insecure:
-                es.error("--port, --user, --key, --insecure require --ssh")
-            out, rc = _exec_serial(ns.target, ns.command)
-        print(out); print(f"[rc={rc}]")
-        return rc if ns.check else 0
+        if not ns.ssh and (ns.port is not None or ns.user is not None or ns.key is not None or ns.insecure):
+            es.error("--port, --user, --key, --insecure require --ssh")
+        return _compat_exec(ns.target, ns.command, check=ns.check, ssh=ns if ns.ssh else None)
 
     if ns.cmd == "port-free":
         return 0 if port_free(ns.host, ns.port) else 1
