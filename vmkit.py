@@ -1303,13 +1303,16 @@ class SshConsole:
                 raise RuntimeError(f"reboot verify failed rc={rc}: {verify!r}\n{out}")
 
     def run(self, cmd: str, timeout: float | None = None,
-            check: bool = False) -> tuple[str, int]:
-        """跑一条命令,返回 (去尾部空白输出, exitcode)。"""
+            check: bool = False, *, report_255: bool = False) -> tuple[str, int]:
+        """跑一条命令,返回 (去尾部空白输出, exitcode). CLI 可选在 ssh 返回 255 时显示 stderr."""
         to = timeout or self.timeout
         try:
-            p = subprocess.run(self._ssh(cmd), capture_output=True, text=True, timeout=to)
+            p = subprocess.run(self._ssh(cmd), capture_output=True, text=True,
+                               errors='replace', timeout=to)
         except subprocess.TimeoutExpired:
             raise Timeout(f"ssh cmd timeout: {cmd!r}")
+        if report_255 and p.returncode == 255 and p.stderr:
+            _diagnostic(p.stderr.removesuffix('\n'))
         out = (p.stdout or "").rstrip("\n")
         if check and p.returncode != 0:
             raise RuntimeError(f"ssh cmd failed rc={p.returncode}: {cmd!r}\n{out}")
@@ -2090,12 +2093,7 @@ def logfilter(level: str = "normal", src=None, out=None) -> int:
         if line or saw_cr:
             flush_line()
     except BrokenPipeError:
-        try:
-            devnull_fd = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull_fd, out.fileno())
-            os.close(devnull_fd)
-        except (OSError, AttributeError):
-            pass
+        _silence_broken_pipe(out)
         for _ in src:
             pass
     return 0
@@ -2126,10 +2124,21 @@ def _collect_spec(value):
     return remote, local
 
 
+def _silence_broken_pipe(stream):
+    # Prevent a second flush failure at interpreter shutdown (exit 120).
+    try:
+        with open(os.devnull, 'wb') as sink:
+            os.dup2(sink.fileno(), stream.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def _diagnostic(message):
     try:
-        print(message, file=sys.stderr)
-    except (OSError, ValueError):  # Broken pipe, full filesystem or closed stream.
+        print(message, file=sys.stderr, flush=True)
+    except BrokenPipeError:
+        _silence_broken_pipe(sys.stderr)
+    except (OSError, ValueError):  # Full filesystem or closed stream.
         pass
 
 
@@ -2715,7 +2724,7 @@ def _cp_cli(ns, parser):
                 guest.put(*paths)
         return 0
     except (Timeout, OSError, ValueError, RuntimeError) as error:
-        print(f'cp {name}: {error}', file=sys.stderr)
+        _diagnostic(f'cp {name}: {error}')
         return 124 if isinstance(error, Timeout) else 125
 
 
@@ -2726,13 +2735,19 @@ def _compat_exec(target, command, *, check=False, ssh=None):
         else:
             out, rc = SshConsole(target, port=22 if ssh.port is None else ssh.port,
                                  user='root' if ssh.user is None else ssh.user, keyfile=ssh.key,
-                                 strict_host_checking=not ssh.insecure).run(command)
-        print(out)
-        print(f'[rc={rc}]')
-        return rc if check else 0
+                                 strict_host_checking=not ssh.insecure).run(command, report_255=True)
     except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         _diagnostic(f'exec {target}: {error}')
         return 124 if isinstance(error, Timeout) else 125
+    try:
+        print(out)
+        print(f'[rc={rc}]', flush=True)
+    except BrokenPipeError:
+        _silence_broken_pipe(sys.stdout)
+    except (OSError, ValueError) as error:
+        _diagnostic(f'exec {target}: stdout (rc={rc}): {error}')
+        return 125
+    return rc if check else 0
 
 
 def _named_exec(argv):
@@ -2755,7 +2770,7 @@ def _named_exec(argv):
             sys.stdout.write(result.stdout)
             return result.returncode
     except (Timeout, OSError, ValueError, RuntimeError) as error:
-        print(f'exec {ns.name}: {error}', file=sys.stderr)
+        _diagnostic(f'exec {ns.name}: {error}')
         return 124 if isinstance(error, Timeout) else 125
 
 

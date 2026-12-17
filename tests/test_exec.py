@@ -1,5 +1,7 @@
 """CLI exec regression tests without a VM, socket or SSH connection."""
 import io
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -55,7 +57,7 @@ class ExecTests(unittest.TestCase):
         self.assertEqual(self.cli("--ssh", "host", "status"), (0, "output\n[rc=7]\n"))
         ssh.assert_called_once_with("host", port=22, user="root", keyfile=None,
                                     strict_host_checking=True)
-        ssh.return_value.run.assert_called_once_with("status")
+        ssh.return_value.run.assert_called_once_with("status", report_255=True)
 
     @patch.object(vmkit, "SshConsole")
     def test_ssh_check(self, ssh):
@@ -67,7 +69,45 @@ class ExecTests(unittest.TestCase):
                 self.assertEqual(result, (rc, f"output\n[rc={rc}]\n"))
                 ssh.assert_called_with("host", port=2222, user="tester", keyfile="key",
                                        strict_host_checking=False)
-                ssh.return_value.run.assert_called_with("uname -r")
+                ssh.return_value.run.assert_called_with("uname -r", report_255=True)
+
+    def test_ssh_text_and_diagnostics(self):
+        cmd = [sys.executable, '-c', 'import os; os.write(1, bytes([255])); '
+               'os.write(2, b"ssh error\\n"); raise SystemExit(255)']
+        with patch.object(vmkit.SshConsole, '_ssh', return_value=cmd), \
+                patch.object(sys, 'stderr', io.StringIO()) as err:
+            self.assertEqual(vmkit.SshConsole('host').run('true'), ('\ufffd', 255))
+            self.assertEqual(err.getvalue(), '')
+            for flags, rc in [((), 0), (('--check',), 255)]:
+                self.assertEqual(self.cli('--ssh', *flags, 'host', 'true'), (rc, '\ufffd\n[rc=255]\n'))
+            self.assertEqual(err.getvalue(), 'ssh error\n' * 2)
+
+    @patch.object(vmkit, '_exec_serial', return_value=('\ufffd', 37))
+    def test_stdout_encoding_error(self, serial):
+        with patch.object(sys, 'stdout', io.TextIOWrapper(io.BytesIO(), encoding='ascii')), \
+                patch.object(sys, 'stderr', io.StringIO()) as err:
+            self.assertEqual(vmkit._compat_exec('sock', 'true', check=True), 125)
+            self.assertIn('stdout (rc=37)', err.getvalue())
+        serial.assert_called_once_with('sock', 'true')
+
+    def test_broken_pipes(self):
+        # Real buffered pipes: a failed shutdown flush can override sys.exit.
+        for stream, args, rc in [('stdout', ['--check', 'sock', 'true'], 37),
+                                 ('stderr', ['vm', '--', 'true'], 124),
+                                 ('stderr', ['vm', 'true'], 125)]:
+            code = """import sys, vmkit
+from unittest.mock import patch
+with patch.object(vmkit, '_exec_serial', return_value=('ok', 37),
+                  side_effect=OSError('socket') if sys.argv[2] == 'vm' else None), \\
+     patch.object(vmkit, '_attached_guest', side_effect=vmkit.Timeout('boot')):
+    sys.exit(vmkit._cli())
+"""
+            reader, writer = os.pipe()
+            os.close(reader)
+            with os.fdopen(writer, 'wb') as pipe:
+                result = subprocess.run([sys.executable, '-c', code, 'exec', *args],
+                                        cwd=Path(vmkit.__file__).parent, **{stream: pipe})
+            self.assertEqual(result.returncode, rc, args)
 
     @patch.object(vmkit, "Console")
     @patch.object(vmkit, "login_alpine")

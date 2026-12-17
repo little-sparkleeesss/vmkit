@@ -323,7 +323,9 @@ python3 vmkit.py ssh wait --port 2222 --user tester --timeout 60
 python3 vmkit.py exec --ssh --check --port 2222 --user tester 127.0.0.1 'uname -r'
 ```
 
-**这两种兼容形式在 CI 中要加 `--check`。** 直接指定串口路径或使用 `exec --ssh` 时，默认打印命令输出和 `[rc=N]`，收到命令结果后返回 `0`。加上 `--check` 后输出格式不变，退出码跟随串口命令或 SSH 客户端。两种模式下 vmkit 自身超时都返回 `124`，串口断线等运行环境错误返回 `125`。
+**这两种兼容形式在 CI 中要加 `--check`。** 直接指定串口路径或使用 `exec --ssh` 时，默认打印命令输出和 `[rc=N]`，收到命令结果后返回 `0`。加上 `--check` 后输出格式不变，退出码跟随串口命令或 SSH 客户端。两种模式下 vmkit 自身超时都返回 `124`，串口断线、无法启动 SSH 客户端等运行环境错误返回 `125`。
+
+OpenSSH 连接失败或主机密钥校验失败通常返回 `255`，远端命令也可能返回同一个值。`exec --ssh` 此时会转发 SSH 客户端的 stderr（可能包含远端命令的错误输出），并打印 `[rc=255]`。默认仍退出 `0`，加 `--check` 退出 `255`，不转换成 `125`。SSH 输出按文本处理，无法解码的字节会替换为占位字符。
 
 在 Python 中，`Console` 提供 `expect()` 和 `sendline()`，可用于编写其他发行版的登录流程。`SshConsole` 默认校验主机密钥，支持 `connect()`、`run()`、`reboot_and_wait()`，以及已有的 `scp_send()` 和 `scp_recv()`。这些 SSH 接口与 `vmkit.py cp` 的 Virtio Serial 通道相互独立。
 
