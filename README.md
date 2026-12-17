@@ -62,14 +62,24 @@ with vmkit.vm("alpine") as guest:
 
 ```bash
 python3 vmkit.py run alpine -v ./inputs:/mnt/inputs:ro -- ls /mnt/inputs
+python3 vmkit.py up alpine --name dev -v ./build:/work:ro
+python3 vmkit.py exec dev -- sh -c 'cp -a /work /tmp/work && /tmp/work/app'
+python3 vmkit.py down dev
 ```
 
 ```python
 with vmkit.vm("alpine", mounts=[("./inputs", "/mnt/inputs")]) as guest:
     guest.run(["ls", "/mnt/inputs"], check=True)
+
+with vmkit.lab() as lab:
+    node = lab.add("client", image="alpine", mounts=[("./build", "/work")])
+    lab.start()
+    node.run("ls /work", check=True)
 ```
 
-仅一次性串口 VM 支持 VirtioFS。`-v` 可重复，必须显式指定 `:ro`；Python 的挂载一律只读。不允许 root、共享宿主机根目录、通过符号链接指定源目录或把 VM 临时目录包含在共享范围内。guest 目标必须是互不重叠的绝对非根路径，已有目录须为空。**只读不等于保密**：guest 能看到共享目录下可读的内容和运行期间的变化。只共享为测试单独准备的输入目录，不要共享含密钥、配置或私有数据的工作区。
+`run`、`up` 和 Lab 节点均支持 VirtioFS。`-v` 可重复，必须显式指定 `:ro`；Python 的挂载一律只读。不允许 root、共享宿主机根目录、通过符号链接指定源目录或把 VM 临时目录包含在共享范围内。guest 目标必须是互不重叠的绝对非根路径，已有目录须为空。**只读不等于保密**：guest 能看到共享目录下可读的内容和运行期间的变化。只共享为测试单独准备的输入目录，不要共享含密钥、配置或私有数据的工作区。
+
+`up` 共享在实例运行期间一直可用。`vmkit.py reboot` 会重新挂载，`down` 断开 QEMU 后辅助进程自行退出。不要移动共享目录。需要独立可写副本或本地文件系统语义时，在 Guest 内复制到普通目录再操作。
 
 为了让 guest 重新打开文件时看到宿主机替换后的内容，使用 `--cache never`。共享不是快照，正在读取的文件仍可能改变。可运行 `VMKIT_TEST_IMAGE=alpine VMKIT_TEST_VIRTIOFS=1 python3 tests/test_kvm.py KVMTests.test_virtiofs -v` 验证当前环境。
 

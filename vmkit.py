@@ -951,14 +951,15 @@ def _start_shares(machine, directory, mounts, stack):
                           '-device', f'vhost-user-fs-pci,chardev={tag},tag={tag}']
 
 
-def _mount_shares(guest):
-    for helper, tag, target in guest.machine._shares:
+def _mount_shares(guest, targets, timeout=30):
+    for index, target in enumerate(targets):
+        tag = f'fs{index}'
         script = (f'set -e; dst={shlex.quote(target)}; mkdir -p "$dst"; '
                   'test "$(readlink -f "$dst")" = "$dst"; '
                   'entries=$(ls -A "$dst" && printf .); test "$entries" = .; '
                   f'mount -t virtiofs -o ro {tag} "$dst"')
-        if guest.run(script).returncode:
-            raise RuntimeError(f'VirtioFS mount failed at {target!r}; check guest virtiofs support and empty target; see {helper.log_path}')
+        if guest.run(script, timeout=timeout).returncode:
+            raise RuntimeError(f'VirtioFS mount failed at {target!r}; check guest virtiofs support and empty target; see {tag}.log')
 
 
 @contextmanager
@@ -1005,7 +1006,7 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, mount
             guest = Guest(machine, con, directory)
             if mounts:
                 phase = 'mount'
-                _mount_shares(guest)
+                _mount_shares(guest, [target for _, _, target in machine._shares])
             phase = "command"
             yield guest
             success = not guest.failed
@@ -1047,9 +1048,10 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, mount
 
 
 class _LabNode:
-    def __init__(self, owner, name, image, networks):
+    def __init__(self, owner, name, image, networks, mounts):
         self._lab, self.name, self.image = owner, name, image
         self.networks = networks
+        self.mounts = tuple(mounts)
         self._ports, self._nics = [], []
         self._guest = None
 
@@ -1080,14 +1082,14 @@ class _Lab:
         self._hub = None
         self._started = self._running = False
 
-    def add(self, name, *, image, networks=()):
+    def add(self, name, *, image, networks=(), mounts=()):
         if self._started:
             raise RuntimeError('lab topology is frozen')
         if not _valid_instance(name) or name in self._nodes:
             raise ValueError('invalid or duplicate lab node name')
         if not isinstance(networks, (list, tuple)) or not all(isinstance(n, str) and n for n in networks):
             raise ValueError('networks must be an ordered list of LAN names')
-        node = _LabNode(self, name, image, tuple(networks))
+        node = _LabNode(self, name, image, tuple(networks), mounts)
         self._nodes[name] = node
         return node
 
@@ -1142,7 +1144,7 @@ class _Lab:
         try:
             self._stack.enter_context(self._network())
             for node in self._nodes.values():
-                node._guest = self._stack.enter_context(vm(node.image, _node=node))
+                node._guest = self._stack.enter_context(vm(node.image, _node=node, mounts=node.mounts))
                 self._check()
             self._running = True
         except BaseException:
@@ -2159,6 +2161,7 @@ class _Instance:
         with self._log_directory(info):
             pass
         self._transfer_socket(info)
+        self._share_files(info)
         # 在删除任一文件前先验证全部剩余资源. QEMU 退出时可能已删除串口.
         for path, key, kind in ((self.disk, 'disk', stat.S_IFREG), (self.sock, 'socket', stat.S_IFSOCK)):
             try:
@@ -2180,7 +2183,32 @@ class _Instance:
                 return None
             return path
 
+    def _share_files(self, info):
+        if not isinstance(info.get('share_files', {}), dict):
+            raise ValueError('invalid share metadata')
+        if not info.get('share_files'):
+            return []
+        paths = []
+        with self._log_directory(info):
+            for filename, identity in info['share_files'].items():
+                if not re.fullmatch(r'fs[0-9]+\.sock(?:\.pid)?', filename):
+                    raise ValueError('invalid share filename')
+                path = os.path.join(info['logs'], filename)
+                kind = stat.S_IFREG if filename.endswith('.pid') else stat.S_IFSOCK
+                try:
+                    if VMGroup._identity(path, kind) != identity:
+                        raise RuntimeError('share socket ownership changed')
+                except FileNotFoundError:
+                    continue
+                paths.append(path)
+        return paths
+
     def _cleanup(self, info):
+        for path in self._share_files(info):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
         transfer = self._transfer_socket(info)
         if transfer:
             os.unlink(transfer)
@@ -2193,7 +2221,7 @@ class _Instance:
                 pass
         os.unlink(self.state)
 
-    def up(self, image, signals=None):
+    def up(self, image, signals=None, mounts=()):
         spec = load_image(image)
         if spec['transport'] != 'serial':
             raise ValueError('up requires a serial image')
@@ -2211,8 +2239,18 @@ class _Instance:
                              extra=['-nic', 'none', '-uuid', info['uuid'], *_transfer_args(logs)],
                              log_path=os.path.join(logs, 'qemu.log'))
             machine._run_signals = signals
+            shares = ExitStack()
             _save_state(self.state, info)
             try:
+                if mounts:
+                    _start_shares(machine, logs, mounts, shares)
+                    info['mounts'] = [target for _, _, target in machine._shares]
+                    info['share_files'] = {}
+                    for _, tag, _ in machine._shares:
+                        for suffix, kind in (('.sock', stat.S_IFSOCK), ('.sock.pid', stat.S_IFREG)):
+                            path = os.path.join(logs, tag + suffix)
+                            if os.path.lexists(path):
+                                info['share_files'][tag + suffix] = VMGroup._identity(path, kind)
                 with open(self.disk, 'xb'):
                     info['disk'] = VMGroup._identity(self.disk, stat.S_IFREG)
                 _save_state(self.state, info)
@@ -2236,6 +2274,8 @@ class _Instance:
                 con = Console(self.sock, log_path=os.path.join(logs, 'serial.log'))
                 try:
                     _build_login(machine, con)
+                    if mounts:
+                        _mount_shares(Guest(machine, con, logs), info['mounts'])
                     _check_startup(machine, 'login')
                 finally:
                     con.close()
@@ -2247,13 +2287,16 @@ class _Instance:
                 if signals:
                     signals.check()
                 print(f'{self.name} ready; logs: {logs}', flush=True)
+                # virtiofsd exits on QEMU disconnect; never signal it by a saved PID.
+                shares.pop_all()
             except BaseException:
                 print(f'up {self.name} failed; logs: {logs}', file=sys.stderr)
                 info.update(starting=False, ready=False)
                 if machine.proc is not None:
                     info['pid'] = machine.proc.pid
                 try:
-                    _stop_foreground(machine)
+                    with shares:
+                        _stop_foreground(machine)
                     info['pid'] = None
                     self._cleanup(info)
                 except Exception:
@@ -2443,6 +2486,8 @@ class _Instance:
                 login_alpine(con, remaining(), wake=False)
                 if boot_id() == before:
                     raise RuntimeError('guest boot_id unchanged')
+                if info.get('mounts'):
+                    _mount_shares(guest, info['mounts'], remaining())
                 ready = dict(info, ready=True)
                 if self.read() != info or self.status(ready)['status'] != 'running':
                     raise RuntimeError('instance changed during reboot')
@@ -2591,6 +2636,8 @@ def _cli() -> int:
     reboot.add_argument('--timeout', type=float, default=120)
     up = sub.add_parser('up', help='启动独立串口实例并等登录就绪')
     up.add_argument('image')
+    up.add_argument('-v', dest='mounts', type=_mount_spec, action='append', default=[], metavar='HOST:/PATH:ro',
+                    help='只读 VirtioFS 共享, 可重复')
     up.add_argument('--name', required=True)
     down = sub.add_parser('down', help='停止实例并删除临时盘, 保留日志')
     down.add_argument('name')
@@ -2763,7 +2810,7 @@ def _cli() -> int:
         try:
             if ns.cmd == 'up':
                 with _RunSignals() as signals:
-                    instance.up(ns.image, signals)
+                    instance.up(ns.image, signals, ns.mounts)
             elif ns.cmd == 'reboot':
                 instance.reboot(ns.timeout)
             else:

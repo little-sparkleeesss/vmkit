@@ -205,6 +205,45 @@ class KVMTests(unittest.TestCase):
             self.assertEqual(guest.run('/mnt/bin/app', check=True).stdout, 'new')
         self.assertTrue(all(proc.poll() is not None for proc in helpers))
 
+    @unittest.skipUnless(os.environ.get('VMKIT_TEST_VIRTIOFS') == '1', 'opt in to rootless VirtioFS')
+    def test_persistent_shares(self):
+        shared = self.root / 'source'
+        shared.mkdir()
+        (shared / 'data').write_text('first')
+        logs = self.root / 'logs'
+
+        def cli(action, *args):
+            cmd = [sys.executable, 'vmkit.py', action, *args]
+            pos = cmd.index('--') if '--' in cmd else len(cmd)
+            cmd[pos:pos] = ['--dir', str(logs)]
+            return subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, check=True).stdout
+
+        try:
+            cli('up', 'alpine', '--name', 'dev', '-v', f'{shared}:/work:ro')
+            self.assertEqual(cli('exec', 'dev', '--', 'cat', '/work/data'), b'first')
+            (shared / 'new').write_text('second')
+            (shared / 'new').replace(shared / 'data')
+            self.assertEqual(cli('exec', 'dev', '--', 'cat', '/work/data'), b'second')
+            cli('reboot', 'dev', '--timeout', '60')
+            cli('cp', 'dev:/work/data', str(self.root / 'copy'))
+            self.assertEqual((self.root / 'copy').read_bytes(), b'second')
+        finally:
+            cli('down', 'dev')
+        self.assertFalse(list(logs.rglob('*.pid')))
+        self.assertFalse(list(logs.rglob('*.sock')))
+
+        sys.path.insert(0, str(ROOT))
+        try:
+            import vmkit
+        finally:
+            sys.path.pop(0)
+        with vmkit.lab() as lab:
+            node = lab.add('client', image='alpine', networks=['lan'], mounts=[(shared, '/work')])
+            lab.start()
+            node.get('/work/data', self.root / 'lab-copy', timeout=10)
+            self.assertEqual((self.root / 'lab-copy').read_bytes(), b'second')
+
     def test_repeated_uploads(self):
         src = self.root / 'binary'
         src.write_bytes(os.urandom(65537))
