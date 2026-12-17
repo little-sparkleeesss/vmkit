@@ -2799,7 +2799,6 @@ def _cp_pair(src, dst, parser):
 @contextmanager
 def _attached_guest(sock):
     directory = os.path.dirname(sock) or '.'
-    _check_instance_directory(directory)
     con = Console(sock)
     try:
         con.connect(10)
@@ -2812,6 +2811,7 @@ def _attached_guest(sock):
 def _cp_cli(ns, parser):
     name, download, paths = _cp_pair(ns.src, ns.dst, parser)
     try:
+        _check_instance_directory(ns.dir)
         with _attached_guest(os.path.join(ns.dir, name + '.sock')) as guest:
             if download:
                 guest.get(*paths)
@@ -2832,6 +2832,13 @@ def _exec_cli(ns, command, parser):
         parser.error('expected an instance name, --socket PATH or --ssh HOST')
     try:
         if ns.ssh:
+            _shell_command(command, ns.timeout)
+        else:
+            _prepare_serial_command(command, ns.timeout)
+    except ValueError as error:
+        parser.error(str(error))
+    try:
+        if ns.ssh:
             ssh = SshConsole(ns.target, port=22 if ns.port is None else ns.port,
                              user='root' if ns.user is None else ns.user, keyfile=ns.key,
                              strict_host_checking=not ns.insecure)
@@ -2839,7 +2846,12 @@ def _exec_cli(ns, command, parser):
             if result.stderr:
                 _diagnostic(result.stderr.removesuffix('\n'))
         else:
-            sock = ns.target if ns.socket else os.path.join('logs' if ns.dir is None else ns.dir, ns.target + '.sock')
+            directory = 'logs' if ns.dir is None else ns.dir
+            if ns.socket:
+                sock = ns.target
+            else:
+                _check_instance_directory(directory)
+                sock = os.path.join(directory, ns.target + '.sock')
             with _attached_guest(sock) as guest:
                 result = guest.run(command, timeout=ns.timeout)
     except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

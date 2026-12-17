@@ -323,9 +323,9 @@ python3 vmkit.py ssh wait --port 2222 --user tester --timeout 60
 python3 vmkit.py exec --ssh --port 2222 --user tester 127.0.0.1 -- uname -r
 ```
 
-三种目标都必须用 `--` 分隔命令和选项。需要 shell 语法时使用 `-- sh -c '...'`，普通命令直接分参数写。`run` 和 `exec` 只接受完整选项名。
+三种目标都必须用 `--` 分隔命令和选项。需要 shell 语法时使用 `-- sh -c '...'`，普通命令直接分参数写。`run` 和 `exec` 只接受完整选项名。实例名和 `--dir` 仍要求可信的非符号链接目录；`exec --socket PATH` 直接连接指定路径，不套用实例目录的符号链接限制。以 `-` 开头的相对路径请写成 `./-name`。
 
-`exec` 不追加状态行，退出码跟随命令或 SSH 客户端。参数错误返回 `2`，vmkit 等待超时返回 `124`，串口断线或无法启动 SSH 客户端等环境错误返回 `125`。串口模式使用 `Guest.run`，需要 Guest 有 `base64` 和 `sh`，输出包含串口上的错误信息。SSH 模式单独转发 stderr，无法解码的字节替换为占位字符。连接或主机密钥校验失败通常返回 `255`，远端命令也可能返回同一个值。
+`exec` 不追加状态行，退出码跟随命令或 SSH 客户端。参数错误返回 `2`，vmkit 等待超时返回 `124`，串口断线或无法启动 SSH 客户端等环境错误返回 `125`。串口模式使用 `Guest.run`，需要 Guest 有 `base64` 和 `sh`，编码后的命令行须小于 4096 字节，更长的脚本请先写入 Guest 文件再执行；输出包含串口上的错误信息。SSH 模式单独转发 stderr，无法解码的字节替换为占位字符。连接或主机密钥校验失败通常返回 `255`，远端命令也可能返回同一个值。
 
 `Console.run()`、`Guest.run()` 和 `SshConsole.run()` 都接受 shell 字符串或参数列表，返回 `subprocess.CompletedProcess`，保留末尾换行。传 `check=True` 时，命令失败抛出 `subprocess.CalledProcessError`。串口的 `stderr` 为 `None`，SSH 单独捕获 `stderr`。
 

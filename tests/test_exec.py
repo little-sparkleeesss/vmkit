@@ -3,6 +3,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -131,6 +132,45 @@ with patch.object(vmkit, '_attached_guest') as attach:
         console.assert_called_once_with('./-s.sock')
         run.assert_called_once_with(['false'], timeout=30)
         console.return_value.close.assert_called_once_with()
+
+    @patch.object(vmkit, "Console")
+    @patch.object(vmkit, "login_alpine")
+    @patch.object(vmkit, "Guest")
+    def test_socket_allows_symlinked_directory(self, guest, login, console):
+        guest.return_value.run.return_value = subprocess.CompletedProcess([], 0, 'ok')
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            link = Path(tmp) / "link"
+            link.symlink_to(real)
+            sock = str(link / "vm.sock")
+            self.assertEqual(self.cli('--socket', sock, '--', 'true'), (0, 'ok'))
+            console.assert_called_once_with(sock)
+        guest.assert_called_once_with(None, console.return_value, str(link))
+
+    @patch.object(vmkit, "Console")
+    @patch.object(vmkit, "login_alpine")
+    def test_named_exec_rejects_symlinked_directory(self, login, console):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            link = Path(tmp) / "link"
+            link.symlink_to(real)
+            with patch.object(sys, "stderr", io.StringIO()) as err:
+                self.assertEqual(self.cli('vm1', '--dir', str(link), '--', 'true'), (125, ''))
+            self.assertIn('symlink', err.getvalue())
+            console.assert_not_called()
+            login.assert_not_called()
+
+    @patch.object(vmkit, "Console")
+    @patch.object(vmkit, "login_alpine")
+    def test_overlong_serial_command_rejected_before_connect(self, login, console):
+        with patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+            self.cli('--socket', 'sock', '--', 'a' * 3000)
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn('serial line limit', err.getvalue())
+        console.assert_not_called()
+        login.assert_not_called()
 
     @patch.object(vmkit, 'Console')
     @patch.object(vmkit, 'SshConsole')
