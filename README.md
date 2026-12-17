@@ -1,18 +1,72 @@
-# vmkit - 无头 KVM VM 工具包(发行版无关)
+# vmkit - 为 CI 和开发调试运行临时 Linux 虚拟机
 
-单文件 Python 库(`vmkit.py`,零依赖、零打包)。在 Linux host 上用 **rootless KVM + QEMU** 构建 base 镜像、
-起若干无头 VM,经**串口**(Alpine 等无 sshd 环境)或 **SSH**(Fedora 等经 hostfwd)无头编排。
-零 host 网络影响(无 host bridge/tap、无 root)。
+当容器共用宿主机内核不够用时，用 vmkit 启动独立内核，测试程序、自定义内核或多机网络。单文件 `vmkit.py`，只用 Python 标准库，无需 root、常驻管理服务、网桥或 tap。`run` 和 `up` 默认没有网卡。
 
-## 如何复用(他处使用)
-vmkit 是单文件库,三种方式任选:
-- **拷贝** `vmkit.py` 到你的项目,`import vmkit` 即可;
-- 把本目录加入 `PYTHONPATH`(或 `sys.path.insert`),再 `import vmkit`;
-- 或作为 **git submodule** 引入(见各项目自身说明)。
+## 快速开始
+
+宿主机需要 Linux、Python 3、`qemu-system-x86_64`、`qemu-img` 和当前用户可读写的 `/dev/kvm`。在项目根目录运行：
+
+```bash
+python3 vmkit.py doctor --deep
+python3 vmkit.py doctor --image alpine
+python3 vmkit.py run alpine -- uname -r
+```
+
+第一条不需要镜像。若第二条提示找不到 `images/alpine/image.json`，请先按下节准备本地镜像。`alpine` 是本地名称，不会自动下载。
+
+| 目的 | 子命令（前面加 `python3 vmkit.py`） |
+|---|---|
+| 执行一次测试并销毁 VM | `run alpine --json -- uname -a` |
+| 多次执行命令 | `up alpine --name dev`、`exec dev -- COMMAND`、`down dev` |
+| 复制独立文件 | `cp ./app dev:/tmp/app` 或 `cp dev:/tmp/result ./result` |
+| 反复读取构建目录 | `up alpine --name dev -v ./build:/work:ro` |
+| 查看实例和启动日志 | `ps --json`、`inspect dev --json`、`logs dev --tail 50` |
+
+CI 用 `run` 或按名称的 `exec` 直接获取 Guest 退出码。需要区别测试失败和环境故障时，用 `run --json` 检查 `error`。多个任务并发使用持久实例时，各自指定独立的 `--dir`。
+
+## 本地镜像与运行自检
+
+```bash
+python3 vmkit.py doctor
+python3 vmkit.py doctor --image alpine --json
+python3 vmkit.py doctor --deep --json
+```
+
+默认仅做静态检查。不指定镜像时检查 `qemu-system-x86_64`、`qemu-img` 和 `/dev/kvm` 读写权限。指定镜像时还会校验镜像描述和文件可读性，仅 SSH 镜像需要 `ssh`。全部通过退出 `0`，检查失败退出 `1`。`--json` 输出一个包含 `ok` 和 `checks` 的对象，每项有 `name`、`ok`、`detail`。
+
+`--deep` 额外在临时目录创建空白 raw 盘和 qcow2 覆盖盘，暂停启动无网卡的 QEMU，连接串口 Unix socket，并通过标准输入输出上的 QMP `query-kvm` 确认 KVM 加速已启用。无需 guest 镜像、ISO 或构建工具，不监听网络端口，不执行 guest 代码。可与 `--image` 合用，但探测始终使用临时空盘，不验证指定镜像的启动和登录。
+
+把已有镜像的描述放在当前工作目录的 `images/<name>/image.json`。例如 `images/alpine/image.json`：
+
+```json
+{"disk":"base.raw", "format":"raw", "transport":"serial", "memory":256, "cpus":1}
+```
+
+`disk`、`format`（`raw` 或 `qcow2`）、`transport`（`serial` 或 `ssh`）必填。`memory`（MiB）和 `cpus` 默认分别为 256 和 1。SSH 镜像可以设置 `user`（默认 `root`）和 `keyfile`（仅填路径，不要写入私钥内容）。`disk` 和 `keyfile` 的相对路径以描述文件所在目录为准。Python 可用 `vmkit.load_image("alpine")` 获取解析后的字典。
+
+### 从 ISO 构建第一个镜像
+
+已有兼容的 base 盘时跳过。准备已校验的 Alpine virt x86_64 ISO，设置 `VMKIT_ISO` 为实际路径。构建需要联网访问 apk 仓库，并临时监听本机回环端口。示例要求新建目录，避免覆盖已有镜像。不要在使用中的 base 上重新构建，也不要提交生成的磁盘和日志。
+
+```bash
+export VMKIT_ISO=/path/to/alpine-virt-x86_64.iso
+python3 - <<'PY'
+import json
+from pathlib import Path
+import vmkit
+
+folder = Path('images/alpine')
+folder.mkdir(parents=True, exist_ok=False)
+vmkit.build_base(out_raw=str(folder / 'base.raw'), packages=['iproute2'], http_port=49180)
+profile = dict(disk='base.raw', format='raw', transport='serial')
+(folder / 'image.json').write_text(json.dumps(profile) + '\n', encoding='utf-8')
+PY
+python3 vmkit.py run alpine -- uname -r
+```
 
 ## 一次性串口测试
 
-准备好下节的 `alpine` 镜像，要求支持 Alpine 串口登录、`sh` 和 `base64 -d`。`run` 暂不支持 SSH 镜像。默认没有网卡，每次创建独立的临时 qcow2 覆盖盘，不直接写入 base。
+准备好上面的 `alpine` 镜像，要求支持 Alpine 串口登录、`sh` 和 `base64 -d`。`run` 暂不支持 SSH 镜像。默认没有网卡，每次创建独立的临时 qcow2 覆盖盘，不直接写入 base。
 
 ```bash
 python3 vmkit.py run alpine -- uname -a
@@ -106,7 +160,7 @@ with vmkit.lab() as lab:
 
 同一实验中同名网络连接到同一个二层 Hub。每个有网络的实验额外启动一个无 guest 的 QEMU 进程，通过 Unix socketpair 转发，不创建宿主机网桥、不监听网络端口、不接外网。不同实验即使网络同名也互相隔离。要求 QEMU 支持 `socket` 和 `hubport` 网络后端。启动中途失败会回滚已启动的节点，离开上下文时自动停止 VM 和 Hub。
 
-### 用自己的内核启动一次性 VM
+## 用自己的内核启动一次性 VM
 
 `run` 和 `vm()` 可以绕过盘内引导程序，使用宿主机上的 Linux 内核和可选的 initramfs。仍使用原镜像的临时覆盖盘、无网卡配置和 Alpine 串口登录。以下仅示范根文件系统标签确实为 `test` 的情况：
 
@@ -156,25 +210,11 @@ python3 vmkit.py gc --json
 
 这些命令默认使用 `logs`，可用 `--dir DIR` 指定同一个可信、仅本用户可写的目录。不要修改、移动 `NAME.vmkit.json` 或覆盖盘，不要在运行中重建 base。`up` 和 `down` 使用目录互斥锁，并发冲突时请稍后重试。`down` 依赖 Linux pidfd 和可读的 `/proc/<pid>/cmdline`，不能确认归属时会报错而非按名称清理。`down` 不用于 `launch` 创建的 VMGroup。
 
-## 本地镜像与运行自检
-
-```bash
-python3 vmkit.py doctor
-python3 vmkit.py doctor --image alpine --json
-python3 vmkit.py doctor --deep --json
-```
-
-默认仅做静态检查。不指定镜像时检查 `qemu-system-x86_64`、`qemu-img` 和 `/dev/kvm` 读写权限。指定镜像时还会校验镜像描述和文件可读性，仅 SSH 镜像需要 `ssh`。全部通过退出 `0`，检查失败退出 `1`。`--json` 输出一个包含 `ok` 和 `checks` 的对象，每项有 `name`、`ok`、`detail`。
-
-`--deep` 额外在临时目录创建空白 raw 盘和 qcow2 覆盖盘，暂停启动无网卡的 QEMU，连接串口 Unix socket，并通过标准输入输出上的 QMP `query-kvm` 确认 KVM 加速已启用。无需 guest 镜像、ISO 或构建工具，不监听网络端口，不执行 guest 代码。可与 `--image` 合用，但探测始终使用临时空盘，不验证指定镜像的启动和登录。
-
-把已有镜像的描述放在当前工作目录的 `images/<name>/image.json`。例如 `images/alpine/image.json`：
-
-```json
-{"disk":"base.raw", "format":"raw", "transport":"serial", "memory":256, "cpus":1}
-```
-
-`disk`、`format`（`raw` 或 `qcow2`）、`transport`（`serial` 或 `ssh`）必填。`memory`（MiB）和 `cpus` 默认分别为 256 和 1。SSH 镜像可以设置 `user`（默认 `root`）和 `keyfile`（仅填路径，不要写入私钥内容）。`disk` 和 `keyfile` 的相对路径以描述文件所在目录为准。Python 可用 `vmkit.load_image("alpine")` 获取解析后的字典。
+## 如何复用(他处使用)
+vmkit 是单文件库,三种方式任选:
+- **拷贝** `vmkit.py` 到你的项目,`import vmkit` 即可;
+- 把本目录加入 `PYTHONPATH`(或 `sys.path.insert`),再 `import vmkit`;
+- 或作为 **git submodule** 引入(见各项目自身说明)。
 
 ## 配置(.env)
 机器/敏感配置(如 ISO 路径)经 `.env` 提供,**不入库**:
@@ -188,7 +228,7 @@ python3 vmkit.py doctor --deep --json
 
 也可直接 `export` 这些变量;`.env` 仅在变量未设置时补值。
 
-## 能力
+## 底层能力
 - **构建 base 镜像**(`build_base`):**可插拔发行版构建器**(`register_builder(distro, fn)` 注册;
   `build_base(distro="alpine", **kw)` 分发,缺省 alpine=旧行为)。
   - `build_alpine`(注册名 `alpine`,引用实现):live ISO -> `setup-disk -m sys` -> `apk add --root` 装包 ->
@@ -212,7 +252,7 @@ python3 vmkit.py doctor --deep --json
     默认 True,仅对一次性测试 VM 显式关。
 - **生命周期**:`VMGroup.launch/stop`;`QemuVM` 单 VM 亦可。
 
-## 核心 API(`vmkit.py`)
+## 底层 API 片段（按需选用）
 ```python
 import vmkit
 # 构建 base(Alpine;iso 取自 $VMKIT_ISO/.env 或传 iso=)
@@ -221,7 +261,7 @@ vmkit.build_base(out_raw="disks/base.raw", packages=["frr","dnsmasq"],
 # 或 Fedora cloud(演示可插拔构建器)
 vmkit.build_base(distro="fedora-cloud", out_qcow2="disks/base.qcow2", release=44)
 # 注册自定义发行版构建器
-def my_builder(*, out_img, ...): ...
+def my_builder(*, out_img, **kwargs): ...
 vmkit.register_builder("myos", my_builder)
 # 起一组 VM
 g = vmkit.VMGroup("disks/base.raw", "disks", "logs")
@@ -252,7 +292,7 @@ s.connect(); out, rc = s.run("uname -r"); s.scp_send("/a", "/tmp/a")
 s.reboot_and_wait(verify="uname -r")
 ```
 
-## CLI
+## 底层 CLI 和兼容接口
 ```bash
 python3 vmkit.py exec <sock> '<cmd>'     # 串口(旧接口,向后兼容)
 python3 vmkit.py exec --ssh [--port] [--user] [--key] [--insecure] <host> '<cmd>'
@@ -322,6 +362,8 @@ python3 vmkit.py exec --ssh --check --port 2222 --user tester 127.0.0.1 'uname -
 
 ```bash
 VMKIT_TEST_IMAGE=alpine python3 tests/test_kvm.py -v
+# 同时测试只读共享时，需要 virtiofsd
+VMKIT_TEST_IMAGE=alpine VMKIT_TEST_VIRTIOFS=1 python3 tests/test_kvm.py -v
 ```
 
 测试并发文件往返、非零退出、超时及取消，检查临时资源与日志，并比较测试前后的 base SHA-256。测试期间不要重建镜像。
@@ -331,6 +373,3 @@ VMKIT_TEST_IMAGE=alpine python3 tests/test_kvm.py -v
 - 检测项:空白错误 / Python 语法(`ast.parse`,不落 `__pycache__`)/ 密钥 / 冲突标记 / 文件尾换行,仅扫暂存新增行。
 - 启用:`bash hooks/install.sh`(`core.hooksPath=hooks`,幂等);跳过:`git commit --no-verify`。
 - merge/rebase 进行中自动跳过(冲突标记为合法内容)。
-
-## 环境要求
-host:Linux + `/dev/kvm`(用户可写)+ `qemu-system-x86_64` + `python3`。Alpine virt ISO(经 `.env` 的 `VMKIT_ISO` 指向)。

@@ -2606,7 +2606,17 @@ def _cli() -> int:
         print(out); print(f"[rc={rc}]")
         return 0
 
-    ap = argparse.ArgumentParser(prog="vmkit")
+    ap = argparse.ArgumentParser(
+        prog="vmkit", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="""使用本地镜像运行临时 VM. 先检查环境, 再选一次性测试或多轮操作:
+  python3 vmkit.py doctor --deep
+  python3 vmkit.py doctor --image alpine
+  python3 vmkit.py run alpine --json -- uname -r
+
+  python3 vmkit.py up alpine --name dev
+  python3 vmkit.py cp ./app dev:/tmp/app
+  python3 vmkit.py exec dev -- /tmp/app
+  python3 vmkit.py down dev""")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     wait = sub.add_parser('wait', help='等待串口实例运行或停止, 不占用串口')
@@ -2644,7 +2654,7 @@ def _cli() -> int:
     for parser in (up, down):
         parser.add_argument('--dir', default='logs', help='实例目录, 默认 logs')
 
-    cp = sub.add_parser('cp', help='通过串口复制文件, 仅一端为 NAME:/PATH',
+    cp = sub.add_parser('cp', help='通过 Virtio Serial 复制文件, 仅一端为 NAME:/PATH',
                         description='上传: cp LOCAL NAME:/PATH; 下载: cp NAME:/PATH LOCAL')
     cp.add_argument('--dir', default='logs', help='串口目录, 默认 logs')
     cp.add_argument('src')
@@ -2704,7 +2714,10 @@ def _cli() -> int:
 
     # exec [--check] [--ssh] <target> <command>
     es = sub.add_parser("exec", help="通过实例名、串口或 SSH 执行命令",
-                        description="按名称执行并透传退出码: exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]")
+                        usage="vmkit exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]\n"
+                              "       vmkit exec [--check] SOCKET 'COMMAND'\n"
+                              "       vmkit exec --ssh [OPTIONS] HOST 'COMMAND'",
+                        description="按名称执行时自动透传退出码. 旧串口和 SSH 形式需指定 --check 才透传.")
     es.add_argument("--check", action="store_true", help="透传命令退出码, 默认仅打印 [rc=N] 并返回 0")
     es.add_argument("--ssh", action="store_true", help="使用 SSH 而非 Alpine 串口")
     es.add_argument("--port", type=int)
