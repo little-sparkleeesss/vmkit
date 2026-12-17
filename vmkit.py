@@ -428,6 +428,36 @@ def _qemu_value(value):
     return str(value).replace(',', ',,')
 
 
+_MAC_RE = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+
+
+def _valid_mac(mac):
+    return isinstance(mac, str) and _MAC_RE.fullmatch(mac) is not None
+
+
+def _validate_disks(disks, label='disk'):
+    if disks is None:
+        return []
+    try:
+        entries = list(disks)
+    except TypeError:
+        raise ValueError(f'{label} must be a list of disk dictionaries') from None
+    for i, disk in enumerate(entries):
+        if (not isinstance(disk, dict) or not disk.get('path') or not disk.get('format')
+                or disk.keys() - {'path', 'format', 'if', 'index', 'extra'}):
+            raise ValueError(f'{label}[{i}]: disk requires path and format; optional: if, index, extra')
+    return entries
+
+
+def _validate_nic(nic):
+    if (not isinstance(nic, dict) or not isinstance(nic.get('netdev'), str)
+            or not nic['netdev'] or nic.keys() - {'netdev', 'mac', 'hostfwd'}):
+        raise ValueError('NIC requires netdev; optional: mac, hostfwd')
+    if 'mac' in nic and not _valid_mac(nic['mac']):
+        raise ValueError(f"invalid MAC address: {nic['mac']!r}")
+    _netdev_id(nic['netdev'])
+
+
 class QemuVM:
     """启动/停止一个 QEMU VM(KVM;盘格式可配;串口走 unix socket 或 file)。
 
@@ -451,16 +481,17 @@ class QemuVM:
         if serial_sock is not None and serial is not None:
             raise ValueError('choose serial_sock or serial, not both')
         self.serial_sock = serial_sock
-        self.disks = disks or []
-        for disk in self.disks:
-            if (not isinstance(disk, dict) or not disk.get('path') or not disk.get('format')
-                    or disk.keys() - {'path', 'format', 'if', 'index', 'extra'}):
-                raise ValueError('disk requires path and format; optional: if, index, extra')
+        self.disks = _validate_disks(disks)
         self.cdrom = cdrom
-        self.nics = nics or []          # [{netdev, mac?, hostfwd?}]
+        if nics is None:
+            self.nics = []
+        else:
+            try:
+                self.nics = list(nics)          # [{netdev, mac?, hostfwd?}]
+            except TypeError:
+                raise ValueError('nics must be a list of NIC dictionaries') from None
         for nic in self.nics:
-            if not isinstance(nic, dict) or not nic.get('netdev') or nic.keys() - {'netdev', 'mac', 'hostfwd'}:
-                raise ValueError('NIC requires netdev; optional: mac, hostfwd')
+            _validate_nic(nic)
         self.mem = mem
         self.smp = smp
         self.fw_cfg = fw_cfg or []      # [(name, val, "string"|"file")] -- QEMU 通用能力,按需注入
@@ -1816,14 +1847,46 @@ class VMGroup:
                 "pidfile": self._pid_identity, "members": self._members}
         _save_state(self._state, data)
 
+    def _validate_vms(self, vms):
+        if not isinstance(vms, dict):
+            raise ValueError('vms must be a mapping of VM names to configs')
+        macs = set()
+        for name, cfg in vms.items():
+            self._paths(name)
+            if not isinstance(cfg, dict):
+                raise ValueError(f'{name}: config must be a dict')
+            nics = cfg.get('nics')
+            if not isinstance(nics, list):
+                raise ValueError(f'{name}: nics must be a list')
+            for i, nic in enumerate(nics):
+                _validate_nic(nic)
+                if 'mac' not in nic:
+                    raise ValueError(f'{name}: nics[{i}] requires an explicit mac')
+                mac = nic['mac'].lower()
+                if mac in macs:
+                    raise ValueError(f'{name}: duplicate MAC address: {nic["mac"]}')
+                macs.add(mac)
+
     def launch(self, vms: dict):
         """vms: {name: {'mem','smp','nics':[{netdev,mac}]}}."""
         with self._lock():
+            self._validate_vms(vms)
             if not os.path.isfile(self.base_raw):
                 raise FileNotFoundError(self.base_raw)
             for path in (self._state, self._pidfile):
                 if os.path.lexists(path):
                     raise FileExistsError(path)
+            for name in vms:
+                disk, sock = self._paths(name)
+                log = os.path.join(self.logs_dir, name + ".qemu.log")
+                if os.path.lexists(disk):
+                    raise FileExistsError(disk)
+                if os.path.lexists(sock):
+                    raise FileExistsError(sock)
+                if os.path.lexists(log):
+                    self._identity(log, stat.S_IFREG)
+                    if os.lstat(log).st_nlink != 1:
+                        raise FileExistsError(log)
             self._members = {}
             self._pid_identity = None
             self._save()

@@ -294,7 +294,7 @@ with TemporaryDirectory() as work:
             raise SystemExit(result.returncode)
 ```
 
-`QemuVM.from_spec(name, spec)` 接受同样的配置字段。每块磁盘必须指定 `path` 和 `format`，可选 `if`、`index`、`extra`。`serial_sock` 与 `serial` 互斥。要传入额外设备或启动参数，可以使用 `extra`。手动配置多张网卡时，每张卡都要有唯一的 MAC 地址，每段写足两位十六进制数，例如 `52:54:00:00:00:0a`。
+`QemuVM.from_spec(name, spec)` 接受同样的配置字段。每块磁盘必须指定 `path` 和 `format`，可选 `if`、`index`、`extra`。`serial_sock` 与 `serial` 互斥。要传入额外设备或启动参数，可以使用 `extra`。`mac` 可省略（例如单机 slirp 网卡）；显式写出时必须是六段两位十六进制数，例如 `52:54:00:00:00:0a`。手动配置多张网卡或多台 VM 时，请为每张卡分配唯一 MAC 地址。
 
 如果需要分多次调用 CLI 管理同一台 QEMU，请在 `spec.json` 中设置 `"daemonize": true` 和独立的 `pidfile`。以下示例假定配置中的 PID 文件为 `logs/test.pid`：
 
@@ -353,7 +353,7 @@ python3 vmkit.py launch group.json
 python3 vmkit.py stop group.json
 ```
 
-- `nics` 与 `QemuVM` 使用同样的字典列表，例如 `[{"netdev": "user,id=n0", "mac": "52:54:00:00:00:01"}]`。空列表表示不创建网卡。
+- `nics` 与 `QemuVM` 使用同样的字典列表，例如 `[{"netdev": "user,id=n0", "mac": "52:54:00:00:00:01"}]`。`VMGroup` 要求每张网卡显式填写格式正确且组内唯一的 `mac`；空列表表示不创建网卡。
 - 每组使用独立、可信且仅当前用户可写的目录。同名磁盘、串口或组状态已存在时，`launch` 会拒绝启动。
 - `launch` 等待串口建立，不保证 Guest 已登录。部分启动失败时会尝试回滚。`stop` 可以重复执行，保留 QEMU 日志。
 - `vms.pid` 每行记录 `name pid`，`vms.json` 用于核对进程和文件归属。跨进程清理需要 Linux pidfd 支持和可读的 `/proc/<pid>/cmdline`。无法确认归属时会保留状态，排查后可用原配置重试 `stop`。

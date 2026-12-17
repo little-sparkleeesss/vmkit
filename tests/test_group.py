@@ -28,7 +28,7 @@ class GroupTests(unittest.TestCase):
         self.proc.poll.return_value = None
         self.mock("sys.stdout", new=io.StringIO())
         self.mock("vmkit.subprocess.run")
-        self.mock("vmkit.subprocess.Popen", side_effect=self.spawn)
+        self.popen = self.mock("vmkit.subprocess.Popen", side_effect=self.spawn)
         self.remote = self.mock("vmkit._stop_group_pid")
         # Stand in for QEMU taking over the pre-bound descriptors.
         self.listen = self.mock('vmkit.socket.socket.getsockopt', return_value=1)
@@ -188,6 +188,27 @@ class GroupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.g.launch({"../base": {"nics": []}})
         self.assert_clean()
+
+    def test_nic_config_validated_before_start(self):
+        nic = {'netdev': 'user,id=n0', 'mac': '52:54:00:00:00:01'}
+        invalid = {
+            'missing nics': {'a': {}},
+            'null nics': {'a': {'nics': None}},
+            'non-list nics': {'a': {'nics': nic}},
+            'missing mac': {'a': {'nics': [{'netdev': 'user,id=n0'}]}},
+            'invalid mac': {'a': {'nics': [{'netdev': 'user,id=n0', 'mac': '52:54:00:00:00:a'}]}},
+            'duplicate mac': {'a': {'nics': [dict(nic)]}, 'b': {'nics': [dict(nic)]}},
+            'case-insensitive duplicate mac': {
+                'a': {'nics': [{'netdev': 'user,id=n0', 'mac': '52:54:00:00:00:0A'}]},
+                'b': {'nics': [{'netdev': 'user,id=n0', 'mac': '52:54:00:00:00:0a'}]},
+            },
+            'second vm invalid': {'a': {'nics': []}, 'b': {'nics': [{'netdev': 'user,id=n0'}]}},
+        }
+        for label, spec in invalid.items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self.g.launch(spec)
+            self.popen.assert_not_called()
+            self.assert_clean()
 
     def test_foreign_disk_and_group(self):
         self.g.launch(self.spec)

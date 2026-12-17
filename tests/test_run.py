@@ -196,6 +196,25 @@ class RunTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             vmkit.QemuVM.from_spec('vm', {'meme': 512})
 
+    def test_device_config_validation_details(self):
+        disks = (d for d in [dict(path='disk', format='raw')])
+        nics = (n for n in [dict(netdev='user,id=n0', mac='52:54:00:00:00:0A')])
+        vm = vmkit.QemuVM('v', disks=disks, nics=nics)
+        for _ in range(2):
+            cmd = vm._cmd()
+            self.assertEqual(cmd.count('-drive'), 1)
+            self.assertEqual(cmd.count('-netdev'), 1)
+            self.assertIn('mac=52:54:00:00:00:0A', ' '.join(cmd))
+        with self.assertRaisesRegex(ValueError, r"disk\[1\].*path and format"):
+            vmkit.QemuVM('v', disks=[{'path': 'a', 'format': 'raw'}, {'path': 'b'}])
+        for nic in [{'netdev': 'user,id=n0', 'mac': '52:54:00:00:00:a'},
+                    {'netdev': 'user,id=n0', 'mac': ''},
+                    {'netdev': 'user,id=n0', 'mac': None},
+                    {'netdev': 'user,id=n0', 'mac': 123},
+                    {'netdev': 'noid'}]:
+            with self.subTest(nic=nic), self.assertRaises(ValueError):
+                vmkit.QemuVM('v', nics=[nic])
+
     def test_comma_values(self):
         cmd = vmkit.QemuVM('v', serial_sock='a,b', disks=[dict(path='c,d', format='raw')])._cmd()
         self.assertIn('file=c,,d,if=virtio,format=raw,index=0', cmd)
