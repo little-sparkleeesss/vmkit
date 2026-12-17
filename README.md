@@ -77,7 +77,7 @@ python3 vmkit.py run alpine \
     -- sh -c '/tmp/app > /tmp/result'
 ```
 
-文件传输统一用 `cp 源 目标`。只有一端写成 `名称:/绝对路径`，在前表示取回，在后表示上传。一次性 `run` 的名称就是镜像名，`--cp` 可重复，先上传，再执行命令，最后取回。旧参数 `--copy LOCAL:/PATH` 和 `--collect /PATH:LOCAL` 仍可用。含冒号的本地文件名请加 `./` 前缀。
+文件传输统一用 `cp 源 目标`。只有一端写成 `名称:/绝对路径`，在前表示取回，在后表示上传。一次性 `run` 的名称就是镜像名，`--cp` 可重复，先上传，再执行命令，最后取回。含冒号的本地文件名请加 `./` 前缀。
 
 对已经启动并进入 Alpine shell 的 VM，直接用实例名，不会新建或停止 VM。默认连接 `logs/<名称>.sock`，其他串口目录用 `--dir` 指定。同一串口一次只连接一个客户端。
 
@@ -289,12 +289,12 @@ with TemporaryDirectory() as work:
         with closing(vmkit.Console(sock)) as console:
             console.connect()
             vmkit.login_alpine(console, wake=False)
-            output, rc = vmkit.run_cmd(console, "uname -r")
-            print(output)
-            raise SystemExit(rc)
+            result = console.run(["uname", "-r"])
+            print(result.stdout, end="")
+            raise SystemExit(result.returncode)
 ```
 
-`QemuVM.from_spec(name, spec)` 接受同样的配置字段。磁盘路径字符串默认表示 raw 盘，qcow2 盘需明确指定格式。要传入额外设备或启动参数，可以使用 `extra`。手动配置多张网卡时，每张卡都要有唯一的 MAC 地址，每段写足两位十六进制数，例如 `52:54:00:00:00:0a`。
+`QemuVM.from_spec(name, spec)` 接受同样的配置字段。每块磁盘必须指定 `path` 和 `format`，可选 `if`、`index`、`extra`。`serial_sock` 与 `serial` 互斥。要传入额外设备或启动参数，可以使用 `extra`。手动配置多张网卡时，每张卡都要有唯一的 MAC 地址，每段写足两位十六进制数，例如 `52:54:00:00:00:0a`。
 
 如果需要分多次调用 CLI 管理同一台 QEMU，请在 `spec.json` 中设置 `"daemonize": true` 和独立的 `pidfile`。以下示例假定配置中的 PID 文件为 `logs/test.pid`：
 
@@ -318,14 +318,16 @@ python3 vmkit.py exec dev --dir runs/test1/logs --timeout 60 -- sh -c 'ip link &
 只有串口路径或 SSH 地址时，使用下面的形式。SSH 示例假定 Guest 的 22 端口已转发到宿主机的 `127.0.0.1:2222`，并已配置登录身份和主机密钥。
 
 ```bash
-python3 vmkit.py exec --check logs/vm1.sock 'test -e /dev/net/tun'
+python3 vmkit.py exec --socket logs/vm1.sock -- test -e /dev/net/tun
 python3 vmkit.py ssh wait --port 2222 --user tester --timeout 60
-python3 vmkit.py exec --ssh --check --port 2222 --user tester 127.0.0.1 'uname -r'
+python3 vmkit.py exec --ssh --port 2222 --user tester 127.0.0.1 -- uname -r
 ```
 
-**这两种兼容形式在 CI 中要加 `--check`。** 直接指定串口路径或使用 `exec --ssh` 时，默认打印命令输出和 `[rc=N]`，收到命令结果后返回 `0`。加上 `--check` 后输出格式不变，退出码跟随串口命令或 SSH 客户端。两种模式下 vmkit 自身超时都返回 `124`，串口断线、无法启动 SSH 客户端等运行环境错误返回 `125`。
+三种目标都必须用 `--` 分隔命令和选项。需要 shell 语法时使用 `-- sh -c '...'`，普通命令直接分参数写。`run` 和 `exec` 只接受完整选项名。
 
-OpenSSH 连接失败或主机密钥校验失败通常返回 `255`，远端命令也可能返回同一个值。`exec --ssh` 此时会转发 SSH 客户端的 stderr（可能包含远端命令的错误输出），并打印 `[rc=255]`。默认仍退出 `0`，加 `--check` 退出 `255`，不转换成 `125`。SSH 输出按文本处理，无法解码的字节会替换为占位字符。
+`exec` 不追加状态行，退出码跟随命令或 SSH 客户端。参数错误返回 `2`，vmkit 等待超时返回 `124`，串口断线或无法启动 SSH 客户端等环境错误返回 `125`。串口模式使用 `Guest.run`，需要 Guest 有 `base64` 和 `sh`，输出包含串口上的错误信息。SSH 模式单独转发 stderr，无法解码的字节替换为占位字符。连接或主机密钥校验失败通常返回 `255`，远端命令也可能返回同一个值。
+
+`Console.run()`、`Guest.run()` 和 `SshConsole.run()` 都接受 shell 字符串或参数列表，返回 `subprocess.CompletedProcess`，保留末尾换行。传 `check=True` 时，命令失败抛出 `subprocess.CalledProcessError`。串口的 `stderr` 为 `None`，SSH 单独捕获 `stderr`。
 
 在 Python 中，`Console` 提供 `expect()` 和 `sendline()`，可用于编写其他发行版的登录流程。`SshConsole` 默认校验主机密钥，支持 `connect()`、`run()`、`reboot_and_wait()`，以及已有的 `scp_send()` 和 `scp_recv()`。这些 SSH 接口与 `vmkit.py cp` 的 Virtio Serial 通道相互独立。
 
@@ -351,6 +353,7 @@ python3 vmkit.py launch group.json
 python3 vmkit.py stop group.json
 ```
 
+- `nics` 与 `QemuVM` 使用同样的字典列表，例如 `[{"netdev": "user,id=n0", "mac": "52:54:00:00:00:01"}]`。空列表表示不创建网卡。
 - 每组使用独立、可信且仅当前用户可写的目录。同名磁盘、串口或组状态已存在时，`launch` 会拒绝启动。
 - `launch` 等待串口建立，不保证 Guest 已登录。部分启动失败时会尝试回滚。`stop` 可以重复执行，保留 QEMU 日志。
 - `vms.pid` 每行记录 `name pid`，`vms.json` 用于核对进程和文件归属。跨进程清理需要 Linux pidfd 支持和可读的 `/proc/<pid>/cmdline`。无法确认归属时会保留状态，排查后可用原配置重试 `stop`。

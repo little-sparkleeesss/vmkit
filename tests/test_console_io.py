@@ -86,20 +86,20 @@ class ConsoleIOTests(unittest.TestCase):
         self.assertIn(b"partial-data", bytes(con.buf))
         self.assertIn("closed", str(raised.exception))
 
-    def test_run_cmd_consumes_marker_before_eof(self):
+    def test_console_run_consumes_marker_before_eof(self):
         con, peer = self.pair()
 
         def reply(line):
-            marker = re.search(r"__RC\d+__", line)[0]
-            peer.sendall(f"echo {line}\r\nresult-line\r\n{marker}=7\r\n".encode())
+            marker = re.search(r"\b[0-9a-f]{32}\b", line)[0]
+            peer.sendall(f"echo {line}\r\n{marker}:begin\r\nresult-line\r\n{marker}:end:7\r\n".encode())
             peer.shutdown(socket.SHUT_WR)
 
         con.sendline = reply
-        out, rc = vmkit.run_cmd(con, "false", timeout=1)
-        self.assertEqual((out, rc), ("result-line", 7))
+        result = con.run("false", timeout=1)
+        self.assertEqual((result.stdout, result.returncode), ("result-line\n", 7))
         self.assertTrue(con._eof)
 
-    def test_run_cmd_eof_without_marker_reports_disconnect(self):
+    def test_console_run_eof_without_marker_reports_disconnect(self):
         con, peer = self.pair()
 
         def reply(line):
@@ -109,7 +109,7 @@ class ConsoleIOTests(unittest.TestCase):
         con.sendline = reply
         start = time.monotonic()
         with self.assertRaises(ConnectionError) as raised:
-            vmkit.run_cmd(con, "sleep 100", timeout=5)
+            con.run("sleep 100", timeout=5)
         self.assertLess(time.monotonic() - start, 0.5)
         self.assertIn("closed", str(raised.exception))
 

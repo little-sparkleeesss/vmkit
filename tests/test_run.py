@@ -52,18 +52,15 @@ class RunTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-nic") + 1], "none")
         self.assertNotIn("-netdev", cmd)
         self.assertTrue(any("virtio-serial" in arg for arg in cmd), cmd)
-        serial = None
-        for i, arg in enumerate(cmd[:-1]):
-            if arg == "-serial" and cmd[i + 1].startswith("unix:"):
-                serial = cmd[i + 1][len("unix:"):].split(",", 1)[0]
+        self.assertEqual(cmd[cmd.index('-serial') + 1], 'chardev:vmkit_uart')
         sockets = []
         for i, arg in enumerate(cmd[:-1]):
             if arg == "-chardev":
                 spec = cmd[i + 1]
-                if "socket" in spec and "path=" in spec:
+                if spec.startswith(("socket,id=vmkit_uart,", "socket,id=transfer,")) and "path=" in spec:
                     sockets.append(spec.split("path=", 1)[1].split(",", 1)[0])
         self.assertTrue(sockets, f"expected a Unix socket file chardev: {cmd}")
-        self.assertTrue(serial is None or any(path != serial for path in sockets), cmd)
+        self.assertEqual(len(set(sockets)), 2, cmd)
 
     def cli(self, *args):
         with patch.object(sys, "argv", ["vmkit.py", "run", "demo", "--timeout", "7", "--", *args]):
@@ -148,7 +145,7 @@ class RunTests(unittest.TestCase):
         self.login.side_effect = None
         self.rc = 7
         with patch.object(vmkit.Guest, "get", side_effect=[None, RuntimeError("failed")]):
-            rc, report = self.json_run("--collect", "/a:one", "--collect", "/b:two")
+            rc, report = self.json_run("--cp", "demo:/a", "one", "--cp", "demo:/b", "two")
         self.assertEqual((rc, report["phase"], report["error"]["code"]), (125, "collect", "infrastructure"))
         self.assertEqual(report["collected"], ["one"])
         self.assertEqual((report["returncode"], report["stdout"]), (7, "  out\ntext"))
@@ -190,8 +187,17 @@ class RunTests(unittest.TestCase):
             vmkit._start_shares(None, alias, [(other, '/a'), (self.src, '/b')], None)
         self.popen.assert_not_called()
 
+    def test_device_config(self):
+        for spec in [dict(disks=['disk']), dict(disks=[dict(path='disk')]),
+                     dict(disks=[dict(path='disk', format='raw', bus='ide')]),
+                     dict(nics=[('user,id=n0', 'mac')]), dict(serial='none', serial_sock='x')]:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                vmkit.QemuVM.from_spec('vm', spec)
+        with self.assertRaises(TypeError):
+            vmkit.QemuVM.from_spec('vm', {'meme': 512})
+
     def test_comma_values(self):
-        cmd = vmkit.QemuVM('v', serial_sock='a,b', disks=['c,d'])._cmd()
+        cmd = vmkit.QemuVM('v', serial_sock='a,b', disks=[dict(path='c,d', format='raw')])._cmd()
         self.assertIn('file=c,,d,if=virtio,format=raw,index=0', cmd)
         self.assertIn('socket,id=vmkit_uart,path=a,,b,server=on,wait=off', cmd)
         self.assertIn('chardev:vmkit_uart', cmd)
@@ -319,12 +325,20 @@ class RunTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.popen.assert_not_called()
 
+    def test_removed_transfer_flags(self):
+        for flag, path in [('--copy', 'local:/in'), ('--collect', '/out:local')]:
+            with patch.object(sys, 'argv', ['vmkit', 'run', 'demo', flag, path, '--', 'true']), \
+                    patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit) as exc:
+                vmkit._cli()
+            self.assertEqual(exc.exception.code, 2)
+        self.popen.assert_not_called()
+
     def test_copy(self):
         app, inp = str(self.root / 'app'), str(self.root / 'in')
         Path(app).touch()
         Path(inp).touch()
         with patch.object(vmkit.Guest, "put") as put, patch.object(sys, "argv", [
-                "vmkit.py", "run", "demo", "--copy", app + ":/tmp/app", "--copy", inp + ":/tmp/in",
+                "vmkit.py", "run", "demo", "--cp", app, "demo:/tmp/app", "--cp", inp, "demo:/tmp/in",
                 "--", "/tmp/app", "/tmp/in"]):
             self.assertEqual(vmkit._cli(), 0)
             self.assertEqual([(str(c.args[0]), c.args[1]) for c in put.call_args_list],
@@ -339,7 +353,7 @@ class RunTests(unittest.TestCase):
 
     def test_collect_cli(self):
         with patch.object(vmkit.Guest, "get") as get, patch.object(sys, "argv", [
-                "vmkit.py", "run", "demo", "--collect", "/tmp/a:one", "--collect", "/tmp/b:two",
+                "vmkit.py", "run", "demo", "--cp", "demo:/tmp/a", "one", "--cp", "demo:/tmp/b", "two",
                 "--", "false"]):
             self.rc = 7
             self.assertEqual(vmkit._cli(), 7)

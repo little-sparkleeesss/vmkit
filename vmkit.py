@@ -189,6 +189,15 @@ def doctor(image: str | None = None, *, deep: bool = False) -> dict:
 
 
 # ===================== 串口驱动 =====================
+def _shell_command(command, timeout):
+    if not math.isfinite(timeout) or timeout <= 0 or not command:
+        raise ValueError("expected a command and a positive finite timeout")
+    script = command if isinstance(command, str) else shlex.join(command)
+    if "\0" in script:
+        raise ValueError("NUL in command")
+    return script
+
+
 class Console:
     """连一个 QEMU unix-socket 串口,提供 expect/send。"""
 
@@ -300,6 +309,32 @@ class Console:
             data = data.encode("latin-1")
         self.s.sendall(data)
 
+    def run(self, command, timeout: float = 30, check: bool = False):
+        """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
+        script = _shell_command(command, timeout)
+        # 避免命令中的控制字符干扰 tty. 尾部哨兵防止命令替换吃掉末尾换行.
+        encoded = base64.b64encode((script + ".").encode()).decode()
+        token = uuid.uuid4().hex
+        line = (f"v=$(printf %s {encoded} | base64 -d) && "
+                f"printf '%s:begin\\n' {token} && sh -c \"${{v%.}}\" </dev/null; "
+                f"printf '%s:end:%d\\n' {token} $?")
+        if len(line) >= 4096:
+            raise ValueError("command exceeds serial line limit")
+        # 起止标记不会出现在回显中. 必须收到完整退出码和换行, 不能只取首位.
+        start = token.encode() + rb":begin\r?\n"
+        end = token.encode() + rb":end:(\d+)\r?\n"
+        self.sendline(line)
+        raw = self.read_until(end, timeout=timeout)
+        begin = re.search(start, raw)
+        finish = re.search(end, raw)
+        if not begin:
+            raise RuntimeError("serial command framing failed; guest requires base64 -d")
+        text = raw[begin.end():finish.start()].replace(b"\r\n", b"\n").decode("utf-8", "replace")
+        result = subprocess.CompletedProcess(command, int(finish.group(1)), text)
+        if check:
+            result.check_returncode()
+        return result
+
     def sendline(self, line: str = "") -> None:
         self.send(line + "\n")
 
@@ -368,12 +403,9 @@ def _qemu_value(value):
 class QemuVM:
     """启动/停止一个 QEMU VM(KVM;盘格式可配;串口走 unix socket 或 file)。
 
-    向后兼容:缺省行为与旧版一致(raw 盘、virtio NIC、unix 串口、前台 Popen)。
-    泛化(全部可选,带默认值):
-      - disks: [path,...](全部 raw) 或 [{"path","format","if","index","extra"?},...] 混合;
-        format=qcow2 的覆盖盘由 QEMU 自动读 backing。
+      - disks: [{"path", "format", "if"?, "index"?, "extra"?}].
       - machine: 如 "q35";None 则不传。
-      - serial: 完整 -serial 参数(如 "file:/x.log");None 则由 serial_sock 拼 unix。
+      - serial: 完整 -serial 参数(如 "file:/x.log"), 与 serial_sock 互斥.
       - nics[].hostfwd: 追加进 user netdev(如 "hostfwd=tcp:127.0.0.1:2222-:22")。
       - daemonize/pidfile: 加 -daemonize -pidfile;is_alive/kill 走 pidfile。
       - kvm/cpu/no_reboot/boot/display: 可配,缺省=现状。
@@ -388,10 +420,19 @@ class QemuVM:
                  kvm: bool = True, cpu: str = "host", no_reboot: bool = True,
                  boot: str | None = None, display: str = "none"):
         self.name = name
+        if serial_sock is not None and serial is not None:
+            raise ValueError('choose serial_sock or serial, not both')
         self.serial_sock = serial_sock
         self.disks = disks or []
+        for disk in self.disks:
+            if (not isinstance(disk, dict) or not disk.get('path') or not disk.get('format')
+                    or disk.keys() - {'path', 'format', 'if', 'index', 'extra'}):
+                raise ValueError('disk requires path and format; optional: if, index, extra')
         self.cdrom = cdrom
         self.nics = nics or []          # [{netdev, mac?, hostfwd?}]
+        for nic in self.nics:
+            if not isinstance(nic, dict) or not nic.get('netdev') or nic.keys() - {'netdev', 'mac', 'hostfwd'}:
+                raise ValueError('NIC requires netdev; optional: mac, hostfwd')
         self.mem = mem
         self.smp = smp
         self.fw_cfg = fw_cfg or []      # [(name, val, "string"|"file")] -- QEMU 通用能力,按需注入
@@ -413,27 +454,12 @@ class QemuVM:
     @classmethod
     def from_spec(cls, name: str, spec: dict):
         """从 spec dict 构造(供 CLI `qemu start <name> <spec.json>` 等用)。"""
-        keys = ("disks", "cdrom", "nics", "mem", "smp", "fw_cfg", "extra",
-                "log_path", "qemu", "machine", "serial", "daemonize", "pidfile",
-                "kvm", "cpu", "no_reboot", "boot", "display")
-        kw = {k: spec[k] for k in keys if k in spec}
-        return cls(name, serial_sock=spec.get("serial_sock"), **kw)
-
-    def _serial_arg(self) -> str:
-        if self.serial is not None:
-            return self.serial
-        if self.serial_sock:
-            return f"unix:{self.serial_sock},server,nowait"
-        return "none"
+        return cls(name, **spec)
 
     @staticmethod
-    def _drive_arg(i: int, d) -> str:
-        """d 为路径字符串(raw)或 dict(path/format/if|bus/index/extra)。"""
-        if isinstance(d, str):
-            d = {"path": d}
-        path = d["path"]
-        fmt = d.get("format", "raw")
-        iface = d.get("if", d.get("bus", "virtio"))
+    def _drive_arg(i: int, d: dict) -> str:
+        path, fmt = d['path'], d['format']
+        iface = d.get('if', 'virtio')
         index = d.get("index", i)
         s = f"file={_qemu_value(path)},if={iface},format={fmt},index={index}"
         extra = d.get("extra")
@@ -450,12 +476,11 @@ class QemuVM:
         if self.no_reboot:
             c += ["-no-reboot"]
         c += ["-name", self.name]
-        if self.serial is None and self.serial_sock and ',' in str(self.serial_sock):
-            # Legacy -serial unix:... splits at the first comma before parsing options.
+        if self.serial is None and self.serial_sock:
             c += ['-chardev', f'socket,id=vmkit_uart,path={_qemu_value(self.serial_sock)},server=on,wait=off',
                   '-serial', 'chardev:vmkit_uart']
         else:
-            c += ['-serial', self._serial_arg()]
+            c += ['-serial', self.serial or 'none']
         c += ['-monitor', 'none']
         if self.machine:
             c += ["-machine", self.machine]
@@ -600,41 +625,6 @@ def login_alpine(con: Console, boot_timeout: float = 120.0, *, wake: bool = True
             con.read_until(rb"# ", timeout=10)
     con.sendline("set +o emacs 2>/dev/null; set +o vi 2>/dev/null; export PS1='SHELL> '")
     con.read_until(rb"SHELL> ", timeout=5)
-
-
-def clean(out_bytes) -> str:
-    """去掉命令回显(第一行,含 SHELL> 提示与命令本身)+ ANSI 转义,保留实际输出。"""
-    s = out_bytes.decode("latin-1", "replace") if isinstance(out_bytes, (bytes, bytearray)) else out_bytes
-    s = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", s)
-    idx = s.find("\n")
-    s = s[idx + 1:] if idx >= 0 else s
-    return s.strip()
-
-
-def run_cmd(con: Console, cmd: str, timeout: float = 20.0):
-    """发一条命令,等到自定义 RC marker,返回 (cleaned_output_str, exitcode)。
-    用时间戳 marker 防撞车。注意:必须在 bytes(con.buf) 副本上 search--
-    re.search(bytearray) 的 group 别名到原 bytearray,随后 del 会使 group 失效变空。
-    先匹配缓冲中的输出,再处理 EOF:对端断开抛 ConnectionError."""
-    marker = f"__RC{int(time.monotonic() * 1000)}__"
-    con.sendline(f"{cmd}; echo {marker}=$?")
-    rx = re.compile((marker + r"=(\d+)").encode())
-    end = time.monotonic() + timeout
-    while True:
-        m = rx.search(bytes(con.buf))
-        if m:
-            out = bytes(con.buf[: m.start()])
-            del con.buf[: m.end()]
-            rc = int(m.group(1)) if m.group(1) else -1
-            return clean(out), rc
-        if getattr(con, "_eof", False) is True:
-            raise ConnectionError("serial connection closed before command completed")
-        remaining = end - time.monotonic()
-        if remaining <= 0:
-            tail = bytes(con.buf[-300:])
-            del con.buf[:]   # 超时:清空残留,避免污染下次 run_cmd 的输出
-            raise Timeout(f"cmd timeout: {cmd!r}; tail={tail!r}")
-        con._drain(min(0.5, remaining))
 
 
 # ===================== 一次性串口 VM =====================
@@ -848,42 +838,18 @@ class Guest:
 
     def run(self, command, timeout: float = 30, check: bool = False):
         """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
-        if not math.isfinite(timeout) or timeout <= 0 or not command:
-            raise ValueError("expected a command and a positive finite timeout")
-        script = command if isinstance(command, str) else shlex.join(command)
-        if "\0" in script:
-            raise ValueError("NUL in command")
-        # 避免命令中的控制字符干扰 tty. 尾部哨兵防止命令替换吃掉末尾换行.
-        encoded = base64.b64encode((script + ".").encode()).decode()
-        token = uuid.uuid4().hex
-        line = (f"v=$(printf %s {encoded} | base64 -d) && "
-                f"printf '%s:begin\\n' {token} && sh -c \"${{v%.}}\" </dev/null; "
-                f"printf '%s:end:%d\\n' {token} $?")
-        if len(line) >= 4096:
-            raise ValueError("command exceeds serial line limit")
-        # 起止标记不会出现在回显中. 必须收到完整退出码和换行, 不能只取首位.
-        start = token.encode() + rb":begin\r?\n"
-        end = token.encode() + rb":end:(\d+)\r?\n"
         con = self.console
-        con._startup_check = lambda: _check_startup(self.machine, "command")
+        previous = con._startup_check
+        con._startup_check = lambda: _check_startup(self.machine, 'command')
         try:
-            con.sendline(line)
-            raw = con.read_until(end, timeout=timeout)
-            begin = re.search(start, raw)
-            finish = re.search(end, raw)
-            if not begin:
-                raise RuntimeError("serial command framing failed; guest requires base64 -d")
-            text = raw[begin.end():finish.start()].replace(b"\r\n", b"\n").decode("utf-8", "replace")
-            result = subprocess.CompletedProcess(command, int(finish.group(1)), text)
+            result = con.run(command, timeout=timeout, check=check)
             self.failed |= result.returncode != 0
-            if check:
-                result.check_returncode()
             return result
         except BaseException:
             self.failed = True
             raise
         finally:
-            con._startup_check = None
+            con._startup_check = previous
 
 
 def _stop_foreground(machine):
@@ -1227,7 +1193,7 @@ class SshConsole:
     """SSH 编排(经 QEMU hostfwd 进 guest 的 sshd),与串口 Console 并存。
 
     供 Fedora 等非 Alpine 发行版使用(如 zfs-compat 的 SSH+hostfwd 编排)。
-    依赖 host 上的 ssh/scp。串口路径仍由 Console/login_alpine/run_cmd 负责。
+    依赖 host 上的 ssh/scp。串口路径仍由 Console/login_alpine 负责。
     """
 
     def __init__(self, host: str, *, port: int = 22, user: str = "root",
@@ -1263,7 +1229,7 @@ class SshConsole:
         deadline = time.monotonic() + t
         while True:
             try:
-                if self.run("true", timeout=5)[1] == 0:
+                if self.run("true", timeout=5).returncode == 0:
                     return
             except Timeout:
                 pass
@@ -1276,7 +1242,7 @@ class SshConsole:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                if self.run("true", timeout=3)[1] != 0:
+                if self.run("true", timeout=3).returncode != 0:
                     return
             except Timeout:
                 return
@@ -1298,25 +1264,20 @@ class SshConsole:
             pass  # 掉线窗口没等到也继续回连（VM 可能已重启完）
         self.connect(timeout=reconnect_timeout)
         if verify is not None:
-            out, rc = self.run(verify, timeout=verify_timeout)
-            if rc != 0:
-                raise RuntimeError(f"reboot verify failed rc={rc}: {verify!r}\n{out}")
+            self.run(verify, timeout=verify_timeout, check=True)
 
-    def run(self, cmd: str, timeout: float | None = None,
-            check: bool = False, *, report_255: bool = False) -> tuple[str, int]:
-        """跑一条命令,返回 (去尾部空白输出, exitcode). CLI 可选在 ssh 返回 255 时显示 stderr."""
-        to = timeout or self.timeout
+    def run(self, command, timeout: float | None = None, check: bool = False):
+        timeout = self.timeout if timeout is None else timeout
+        script = _shell_command(command, timeout)
         try:
-            p = subprocess.run(self._ssh(cmd), capture_output=True, text=True,
-                               errors='replace', timeout=to)
+            result = subprocess.run(self._ssh(script), capture_output=True, text=True,
+                                    errors='replace', timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise Timeout(f"ssh cmd timeout: {cmd!r}")
-        if report_255 and p.returncode == 255 and p.stderr:
-            _diagnostic(p.stderr.removesuffix('\n'))
-        out = (p.stdout or "").rstrip("\n")
-        if check and p.returncode != 0:
-            raise RuntimeError(f"ssh cmd failed rc={p.returncode}: {cmd!r}\n{out}")
-        return out, p.returncode
+            raise Timeout(f"ssh cmd timeout: {command!r}")
+        result.args = command
+        if check:
+            result.check_returncode()
+        return result
 
     def scp_send(self, local: str, remote: str):
         subprocess.run(["scp"] + self.opts + ["-P", str(self.port), local,
@@ -1421,7 +1382,7 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
             f.truncate(size_gb * 1024 ** 3)
 
         sock = "/tmp/vmkit-build.sock"
-        vm = QemuVM("vmkit-build", serial_sock=sock, cdrom=iso, disks=[out_raw],
+        vm = QemuVM("vmkit-build", serial_sock=sock, cdrom=iso, disks=[dict(path=out_raw, format="raw")],
                     nics=[{"netdev": "user,id=n0"}], mem=mem, smp=smp,
                     log_path=out_raw + ".qemu.log")
         print(f">> building {out_raw} (iso={iso}, {len(packages)} pkgs, {len(bake_files)} bake_files)", flush=True)
@@ -1432,9 +1393,8 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
             print("== build shell ok ==", flush=True)
 
             def step(name, cmd, to=60):
-                out, rc = run_cmd(con, cmd, timeout=to)
-                print(f">>> {name} [rc={rc}]\n{out}", flush=True)
-                return rc
+                result = con.run(cmd, timeout=to)
+                print(f">>> {name} [rc={result.returncode}]\n{result.stdout}", flush=True)
 
             step("static slirp",
                  f"ip link set eth0 up; ip addr add {SLIRP_IP}/24 dev eth0; "
@@ -1612,11 +1572,7 @@ def provision_cloud_vm(*, out_qcow2: str, host_port: int, ssh_user: str,
     """
     assert_port_free("127.0.0.1", host_port)
     disks = [{"path": out_qcow2, "format": "qcow2"}]
-    for d in (extra_disks or []):
-        if isinstance(d, dict):
-            disks.append(d)
-        else:
-            disks.append({"path": d, "format": "qcow2"})
+    disks.extend(extra_disks or [])
     vm = QemuVM("vmkit-provision",
                 disks=disks,
                 cdrom=seed_iso,
@@ -1637,8 +1593,8 @@ def provision_cloud_vm(*, out_qcow2: str, host_port: int, ssh_user: str,
         if provision_script:
             con.scp_send(provision_script, "/tmp/provision.sh")
             try:
-                out, rc = con.run("sudo bash /tmp/provision.sh",
-                                  timeout=provision_timeout, check=False)
+                result = con.run("sudo bash /tmp/provision.sh", timeout=provision_timeout)
+                out, rc = result.stdout, result.returncode
             except Timeout:
                 raise Timeout(f"provision script timeout: {provision_script!r}")
         if poweroff_after:
@@ -1833,7 +1789,7 @@ class VMGroup:
         _save_state(self._state, data)
 
     def launch(self, vms: dict):
-        """vms: {name: {'mem','smp','nics':[(netdev,mac)]}}."""
+        """vms: {name: {'mem','smp','nics':[{netdev,mac}]}}."""
         with self._lock():
             if not os.path.isfile(self.base_raw):
                 raise FileNotFoundError(self.base_raw)
@@ -1860,11 +1816,11 @@ class VMGroup:
                             self._identity(log, stat.S_IFREG)
                             if os.lstat(log).st_nlink != 1:
                                 raise FileExistsError(log)
-                        nics = [{"netdev": nd, "mac": mac} for nd, mac in cfg["nics"]]
+                        nics = cfg["nics"]
                         token = str(uuid.uuid4())
-                        vm = QemuVM(name, serial_sock=sock, disks=[disk], nics=nics,
+                        vm = QemuVM(name, serial_sock=sock, disks=[dict(path=disk, format="raw")], nics=nics,
                                     mem=cfg.get("mem", 256), smp=cfg.get("smp", 1),
-                                    log_path=log, extra=["-uuid", token])
+                                    log_path=log, extra=["-uuid", token] + ([] if nics else ["-nic", "none"]))
                         def register_disk(identity):
                             self._members[name] = dict(disk=identity, uuid=token, pid=None,
                                                        sock=None, phase='creating')
@@ -2100,30 +2056,6 @@ def logfilter(level: str = "normal", src=None, out=None) -> int:
 
 
 # ===================== CLI =====================
-def _exec_serial(sock: str, cmd: str) -> tuple[str, int]:
-    con = Console(sock, log_path=None)
-    try:
-        con.connect(10)
-        login_alpine(con, 60)
-        return run_cmd(con, cmd, timeout=30)
-    finally:
-        con.close()
-
-
-def _copy_spec(value):
-    local, sep, remote = value.partition(":/")
-    if not local or not sep or not remote or remote.endswith("/"):
-        raise ValueError("expected LOCAL:/absolute/guest/path")
-    return local, "/" + remote
-
-
-def _collect_spec(value):
-    remote, _, local = value.partition(":")
-    if not remote.startswith("/") or remote.endswith("/") or not local or local.endswith("/"):
-        raise ValueError("expected /absolute/guest/path:LOCAL")
-    return remote, local
-
-
 def _silence_broken_pipe(stream):
     # Prevent a second flush failure at interpreter shutdown (exit 120).
     try:
@@ -2703,9 +2635,10 @@ def _cp_pair(src, dst, parser):
 
 
 @contextmanager
-def _attached_guest(name, directory):
+def _attached_guest(sock):
+    directory = os.path.dirname(sock) or '.'
     _check_instance_directory(directory)
-    con = Console(os.path.join(directory, name + '.sock'))
+    con = Console(sock)
     try:
         con.connect(10)
         login_alpine(con, 60)
@@ -2717,7 +2650,7 @@ def _attached_guest(name, directory):
 def _cp_cli(ns, parser):
     name, download, paths = _cp_pair(ns.src, ns.dst, parser)
     try:
-        with _attached_guest(name, ns.dir) as guest:
+        with _attached_guest(os.path.join(ns.dir, name + '.sock')) as guest:
             if download:
                 guest.get(*paths)
             else:
@@ -2728,70 +2661,42 @@ def _cp_cli(ns, parser):
         return 124 if isinstance(error, Timeout) else 125
 
 
-def _compat_exec(target, command, *, check=False, ssh=None):
+def _exec_cli(ns, command, parser):
+    if not ns.ssh and (ns.port is not None or ns.user is not None or ns.key is not None or ns.insecure):
+        parser.error('--port, --user, --key, --insecure require --ssh')
+    if (ns.ssh or ns.socket) and ns.dir is not None:
+        parser.error('--dir requires an instance name')
+    if not ns.target or not (ns.ssh or ns.socket or _valid_instance(ns.target)):
+        parser.error('expected an instance name, --socket PATH or --ssh HOST')
     try:
-        if ssh is None:
-            out, rc = _exec_serial(target, command)
+        if ns.ssh:
+            ssh = SshConsole(ns.target, port=22 if ns.port is None else ns.port,
+                             user='root' if ns.user is None else ns.user, keyfile=ns.key,
+                             strict_host_checking=not ns.insecure)
+            result = ssh.run(command, timeout=ns.timeout)
+            if result.stderr:
+                _diagnostic(result.stderr.removesuffix('\n'))
         else:
-            out, rc = SshConsole(target, port=22 if ssh.port is None else ssh.port,
-                                 user='root' if ssh.user is None else ssh.user, keyfile=ssh.key,
-                                 strict_host_checking=not ssh.insecure).run(command, report_255=True)
+            sock = ns.target if ns.socket else os.path.join('logs' if ns.dir is None else ns.dir, ns.target + '.sock')
+            with _attached_guest(sock) as guest:
+                result = guest.run(command, timeout=ns.timeout)
     except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        _diagnostic(f'exec {target}: {error}')
+        _diagnostic(f'exec {ns.target}: {error}')
         return 124 if isinstance(error, Timeout) else 125
     try:
-        print(out)
-        print(f'[rc={rc}]', flush=True)
+        sys.stdout.write(result.stdout)
+        sys.stdout.flush()
     except BrokenPipeError:
         _silence_broken_pipe(sys.stdout)
     except (OSError, ValueError) as error:
-        _diagnostic(f'exec {target}: stdout (rc={rc}): {error}')
+        _diagnostic(f'exec {ns.target}: stdout (rc={result.returncode}): {error}')
         return 125
-    return rc if check else 0
-
-
-def _named_exec(argv):
-    import argparse
-    parser = argparse.ArgumentParser(prog='vmkit exec', usage='vmkit exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]')
-    parser.add_argument('name')
-    parser.add_argument('--dir', default='logs')
-    parser.add_argument('--timeout', type=float, default=30)
-    split = argv.index('--') if '--' in argv else len(argv)
-    ns = parser.parse_args(argv[:split])
-    if not _valid_instance(ns.name):
-        parser.error('invalid instance name')
-    if split + 1 >= len(argv):
-        parser.error('expected -- COMMAND [ARG ...]')
-    if not math.isfinite(ns.timeout) or ns.timeout <= 0:
-        parser.error('--timeout must be positive and finite')
-    try:
-        with _attached_guest(ns.name, ns.dir) as guest:
-            result = guest.run(argv[split + 1:], timeout=ns.timeout)
-            sys.stdout.write(result.stdout)
-            return result.returncode
-    except (Timeout, OSError, ValueError, RuntimeError) as error:
-        _diagnostic(f'exec {ns.name}: {error}')
-        return 124 if isinstance(error, Timeout) else 125
+    return result.returncode
 
 
 def _cli() -> int:
     import argparse, json
     argv = sys.argv[1:]
-
-    if (argv[:1] == ['exec'] and len(argv) >= 2 and not argv[1].startswith('--')
-            and argv[1] != '-h'):
-        if len(argv) < 3:
-            _diagnostic("用法: vmkit.py exec <sock> '<cmd>'")
-            return 2
-        # Only an option-like first token makes a later -- a named exec delimiter.
-        # A bare --dir/--timeout can itself be the legacy command string.
-        first = argv[2]
-        if ((first.startswith('-') and '--' in argv[2:]) or first.startswith(('--dir=', '--timeout='))
-                or (first in ('--dir', '--timeout') and len(argv) > 3 and argv[3] != '--check')
-                or (first in ('-h', '--help') and _valid_instance(argv[1]))):
-            return _named_exec(argv[1:])
-        if '--check' not in argv[2:]:
-            return _compat_exec(argv[1], first)
 
     ap = argparse.ArgumentParser(
         prog="vmkit", formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2847,7 +2752,7 @@ def _cli() -> int:
     cp.add_argument('src')
     cp.add_argument('dst')
 
-    rp = sub.add_parser("run", help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [-v HOST:/PATH:ro]... [--cp SRC DST]... [--kernel FILE [--initrd FILE] --append CMDLINE] [--timeout N] -- COMMAND [ARG ...]")
+    rp = sub.add_parser("run", allow_abbrev=False, help="启动一次性串口 VM 执行命令", usage="vmkit run IMAGE [--json] [-v HOST:/PATH:ro]... [--cp SRC DST]... [--kernel FILE [--initrd FILE] --append CMDLINE] [--timeout N] -- COMMAND [ARG ...]")
     rp.add_argument('-v', dest='mounts', type=_mount_spec, action='append', default=[], metavar='HOST:/PATH:ro',
                     help='通过 VirtioFS 只读共享目录, 必须指定 :ro, 可重复')
     rp.add_argument('--kernel', help='从宿主机内核文件直接启动, 需显式指定 --append')
@@ -2855,10 +2760,6 @@ def _cli() -> int:
     rp.add_argument('--append', help='完整内核命令行, 指定实际 root 和 console=ttyS0')
     rp.add_argument('--cp', nargs=2, action='append', default=[], metavar=('SRC', 'DST'),
                     help='一端为 IMAGE:/PATH, 执行前上传或执行后下载, 可重复')
-    rp.add_argument("--copy", type=_copy_spec, action="append", default=[], metavar="LOCAL:/PATH",
-                    help="测试前上传普通文件到 guest 绝对路径, 可重复, 每个文件最多 512 MiB")
-    rp.add_argument("--collect", type=_collect_spec, action="append", default=[], metavar="/PATH:LOCAL",
-                    help="命令结束后收集普通文件至新路径, 可重复, 每个文件最多 256 MiB")
     rp.add_argument("--json", action="store_true", help="输出一个 JSON 对象, 区分 guest 返回码与运行错误")
     rp.add_argument("image")
     rp.add_argument("--timeout", type=float, default=30, help="命令超时秒数, 默认 30")
@@ -2899,21 +2800,20 @@ def _cli() -> int:
     st = sub.add_parser("status", help="扫描 pidfile 目录列出运行中 VM")
     st.add_argument("--dir", default=".")
 
-    # exec [--check] [--ssh] <target> <command>
-    es = sub.add_parser("exec", help="通过实例名、串口或 SSH 执行命令",
-                        usage="vmkit exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]\n"
-                              "       vmkit exec [--check] SOCKET 'COMMAND'\n"
-                              "       vmkit exec --ssh [OPTIONS] HOST 'COMMAND'",
-                        description="按名称执行时自动透传退出码. 旧串口和 SSH 形式需指定 --check 才透传.")
-    es.add_argument("--check", action="store_true", help="透传命令退出码, 默认仅打印 [rc=N] 并返回 0")
-    es.add_argument("--ssh", action="store_true", help="使用 SSH 而非 Alpine 串口")
+    es = sub.add_parser('exec', allow_abbrev=False, help='通过实例名, 串口或 SSH 执行命令',
+                        usage='vmkit exec (NAME | --socket PATH | --ssh HOST) [OPTIONS] -- COMMAND [ARG ...]',
+                        description='透传命令退出码. 需要 shell 语法时使用 -- sh -c SCRIPT.')
+    mode = es.add_mutually_exclusive_group()
+    mode.add_argument('--socket', action='store_true', help='目标为 Alpine 串口路径')
+    mode.add_argument('--ssh', action='store_true', help='目标为 SSH 主机')
+    es.add_argument('--dir', help='实例目录, 默认 logs')
+    es.add_argument('--timeout', type=float, default=30, help='命令超时秒数, 默认 30')
     es.add_argument("--port", type=int)
     es.add_argument("--user")
     es.add_argument("--key")
     es.add_argument("--insecure", action="store_true",
                     help="关闭 host key 校验(仅限可信/一次性环境)")
-    es.add_argument("target", help="串口 socket 路径或 SSH 主机")
-    es.add_argument("command", help="单个命令字符串")
+    es.add_argument('target', help='实例名, 串口路径或 SSH 主机')
 
     # port-free:端口是否可绑定(复用 port_free,供 shell 编排做端口预检)
     pf = sub.add_parser("port-free", help="端口是否可绑定（0=可绑定，1=已占用）")
@@ -2941,22 +2841,27 @@ def _cli() -> int:
                         help="关闭 host key 校验(仅限可信/一次性环境)")
         pp.add_argument("--timeout", type=float, default=120.0)
 
-    if argv[:1] == ["run"]:
-        split = argv.index("--") if "--" in argv else len(argv)
+    if argv[:1] in (['run'], ['exec']):
+        split = argv.index('--') if '--' in argv else len(argv)
         ns = ap.parse_args(argv[:split])
-        if split + 1 >= len(argv):
-            rp.error("expected -- COMMAND [ARG ...]")
+        parser = es if ns.cmd == 'exec' else rp
+        command = argv[split + 1:]
+        if not command:
+            parser.error('expected -- COMMAND [ARG ...]')
         if not math.isfinite(ns.timeout) or ns.timeout <= 0:
-            rp.error("--timeout must be positive and finite")
+            parser.error('--timeout must be positive and finite')
+        if ns.cmd == 'exec':
+            return _exec_cli(ns, command, es)
+        uploads, downloads = [], []
         for src, dst in ns.cp:
             name, download, paths = _cp_pair(src, dst, rp)
             if name != ns.image:
                 rp.error(f'--cp guest must be {ns.image}:/PATH')
-            (ns.collect if download else ns.copy).append(paths)
+            (downloads if download else uploads).append(paths)
         boot = {key: getattr(ns, key) for key in ('kernel', 'initrd', 'append') if getattr(ns, key) is not None}
         if ns.mounts:
             boot['mounts'] = ns.mounts
-        return _run_cli(ns.image, argv[split + 1:], ns.timeout, ns.copy, ns.collect, ns.json, **boot)
+        return _run_cli(ns.image, command, ns.timeout, uploads, downloads, ns.json, **boot)
 
     ns = ap.parse_args(argv)
     if ns.cmd in ('ps', 'logs', 'inspect', 'wait', 'gc'):
@@ -3105,11 +3010,6 @@ def _cli() -> int:
         for name, pid in alive:
             print(f"{name} {pid}")
         return 0
-
-    if ns.cmd == "exec":
-        if not ns.ssh and (ns.port is not None or ns.user is not None or ns.key is not None or ns.insecure):
-            es.error("--port, --user, --key, --insecure require --ssh")
-        return _compat_exec(ns.target, ns.command, check=ns.check, ssh=ns if ns.ssh else None)
 
     if ns.cmd == "port-free":
         return 0 if port_free(ns.host, ns.port) else 1

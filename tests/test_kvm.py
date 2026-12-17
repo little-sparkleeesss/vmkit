@@ -127,6 +127,10 @@ vmkit._Instance('dev', sys.argv[1]).up('alpine')
             for path in details['logs'].values():
                 self.assertTrue(Path(path).is_file())
             self.assertEqual(cli('exec', 'dev', '--', 'sh', '-c', 'echo /sys/class/net/*').strip(), b'/sys/class/net/lo')
+            result = subprocess.run([sys.executable, 'vmkit.py', 'exec', '--socket', details['socket'],
+                                     '--', 'sh', '-c', 'printf "%s" "$1"; exit 47', 'sh', 'a b;$x'],
+                                    cwd=ROOT, capture_output=True, timeout=45)
+            self.assertEqual((result.stdout, result.returncode), (b'a b;$x', 47), result.stderr)
             full = cli('logs', 'dev')
             self.assertTrue(full)
             # Unix tail counts LF only. Serial redrawing can contain bare CR.
@@ -209,6 +213,33 @@ vmkit._Instance('dev', sys.argv[1]).up('alpine')
                 self.assertEqual(path.name, key + ".log")
             self.assertGreater(Path(report["logs"]["serial"]).stat().st_size, 0)
         return proc.returncode, report
+
+    def test_group_devices(self):
+        vmkit = self.load_vmkit()
+        if vmkit.load_image('alpine')['format'] != 'raw':
+            self.skipTest('VMGroup requires a raw image')
+        group = vmkit.VMGroup(self.base, self.root / 'disks', self.root / 'logs')
+        mac = '52:54:00:00:00:0a'
+        try:
+            group.launch({'offline': {'nics': []}, 'wired': {'nics': [
+                {'netdev': 'user,id=n0,restrict=on', 'mac': mac}]}})
+            # Attach both before waiting for either boot prompt. Do not wake SYSLINUX.
+            consoles = {name: vmkit.Console(vm.serial_sock) for name, vm in group.vms.items()}
+            try:
+                for console in consoles.values():
+                    console.connect()
+                for console in consoles.values():
+                    vmkit.login_alpine(console, boot_timeout=45, wake=False)
+                result = consoles['offline'].run('echo /sys/class/net/*', check=True)
+                self.assertEqual(result.stdout.strip(), '/sys/class/net/lo')
+                result = consoles['wired'].run(['cat', '/sys/class/net/eth0/address'], check=True)
+                self.assertEqual(result.stdout.strip(), mac)
+            finally:
+                for console in consoles.values():
+                    console.close()
+        finally:
+            group.stop()
+        self.assertFalse(list(self.root.rglob('*.raw')))
 
     def test_lab_isolation(self):
         vmkit = self.load_vmkit()

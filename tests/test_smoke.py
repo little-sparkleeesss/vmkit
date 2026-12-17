@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """vmkit 冒烟测试(不依赖 KVM/VM)。运行: python3 tests/test_smoke.py
 
-覆盖:向后兼容 API 面 + v2 泛化(盘格式/hostfwd/machine/daemonize/SshConsole/build 注册表/CLI)。
+覆盖:API + v2 泛化(盘格式/hostfwd/machine/daemonize/SshConsole/build 注册表/CLI)。
 """
 import os
 import subprocess
@@ -16,9 +16,9 @@ def check(name, cond):
     print(f"  ok  {name}")
 
 
-print("== 向后兼容 API 面 ==")
+print("== API ==")
 for n in ("Console", "QemuVM", "VMGroup", "SshConsole",
-          "login_alpine", "run_cmd", "build_base", "register_builder",
+          "login_alpine", "build_base", "register_builder",
           "create_overlay", "port_free", "provision_cloud_vm"):
     check(f"has {n}", hasattr(vmkit, n))
 
@@ -26,18 +26,18 @@ import inspect  # noqa: E402
 sig = inspect.signature(vmkit.build_base)
 check("build_base distro 缺省=alpine", sig.parameters["distro"].default == "alpine")
 sa = inspect.signature(vmkit.build_alpine)
-check("build_alpine 保留旧参", all(p in sa.parameters for p in ("out_raw", "packages", "apk_repos")))
+check("build_alpine 参数", all(p in sa.parameters for p in ("out_raw", "packages", "apk_repos")))
 
-print("== QemuVM 泛化:旧式缺省=现状 ==")
-old = vmkit.QemuVM("v", serial_sock="/tmp/v.sock", disks=["/d/a.raw"],
+print("== QemuVM 基础配置 ==")
+old = vmkit.QemuVM("v", serial_sock="/tmp/v.sock", disks=[dict(path="/d/a.raw", format="raw")],
                    nics=[{"netdev": "user,id=n0"}])
 c = " ".join(old._cmd())
-check("旧式 default raw", "format=raw" in c)
-check("旧式 unix 串口", "unix:/tmp/v.sock,server,nowait" in c)
-check("旧式无 -machine", "-machine" not in c)
-check("旧式无 -daemonize", "-daemonize" not in c)
+check("显式 raw", "format=raw" in c)
+check(" unix 串口", "path=/tmp/v.sock,server=on,wait=off" in c)
+check("无 -machine", "-machine" not in c)
+check("无 -daemonize", "-daemonize" not in c)
 
-print("== QemuVM 泛化:新式能力 ==")
+print("== QemuVM 高级配置 ==")
 new = vmkit.QemuVM("v2", disks=[{"path": "/o.qcow2", "format": "qcow2"}],
                    nics=[{"netdev": "user,id=n0", "hostfwd": "hostfwd=tcp:127.0.0.1:2222-:22"}],
                    machine="q35", daemonize=True, pidfile="/p.pid", serial="file:/s")

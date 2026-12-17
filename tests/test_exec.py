@@ -24,7 +24,7 @@ class ExecTests(unittest.TestCase):
         run = guest.return_value.run
         run.return_value.stdout = "  result"
         run.return_value.returncode = 37
-        for options, directory, timeout in [((), "logs", 30), (("--time", "7"), "logs", 7),
+        for options, directory, timeout in [((), "logs", 30), (("--timeout", "7"), "logs", 7),
                                             (("--dir", "tmp", "--timeout", "9"), "tmp", 9)]:
             with self.subTest(options=options):
                 console.reset_mock()
@@ -53,53 +53,65 @@ class ExecTests(unittest.TestCase):
 
     @patch.object(vmkit, "SshConsole")
     def test_ssh_dispatch(self, ssh):
-        ssh.return_value.run.return_value = ("output", 7)
-        self.assertEqual(self.cli("--ssh", "host", "status"), (0, "output\n[rc=7]\n"))
-        ssh.assert_called_once_with("host", port=22, user="root", keyfile=None,
+        run = ssh.return_value.run
+        run.return_value = subprocess.CompletedProcess([], 7, 'output', '')
+        self.assertEqual(self.cli('--ssh', 'host', '--', 'status'), (7, 'output'))
+        ssh.assert_called_once_with('host', port=22, user='root', keyfile=None,
                                     strict_host_checking=True)
-        ssh.return_value.run.assert_called_once_with("status", report_255=True)
-
-    @patch.object(vmkit, "SshConsole")
-    def test_ssh_check(self, ssh):
+        run.assert_called_once_with(['status'], timeout=30)
         for rc in (0, 7, 255):
-            with self.subTest(rc=rc):
-                ssh.return_value.run.return_value = ("output", rc)
-                result = self.cli("--ssh", "--check", "--port", "2222", "--user", "tester",
-                                  "--key", "key", "--insecure", "host", "uname -r")
-                self.assertEqual(result, (rc, f"output\n[rc={rc}]\n"))
-                ssh.assert_called_with("host", port=2222, user="tester", keyfile="key",
-                                       strict_host_checking=False)
-                ssh.return_value.run.assert_called_with("uname -r", report_255=True)
+            run.return_value = subprocess.CompletedProcess([], rc, 'output\n\n', '')
+            result = self.cli('--ssh', '--port', '2222', '--user', 'tester', '--timeout', '9',
+                              '--key', 'key', '--insecure', 'host', '--', 'printf', 'a b', '', '$x')
+            self.assertEqual(result, (rc, 'output\n\n'))
+            ssh.assert_called_with('host', port=2222, user='tester', keyfile='key',
+                                   strict_host_checking=False)
+            run.assert_called_with(['printf', 'a b', '', '$x'], timeout=9)
+
+    def test_ssh_argv(self):
+        ssh = vmkit.SshConsole('host')
+        with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+            ssh.run(['printf', 'a b', '', '$x'])
+            self.assertEqual(run.call_args.args[0][-1], "printf 'a b' '' '$x'")
+            for timeout in (0, -1, float('nan')):
+                with self.assertRaises(ValueError):
+                    ssh.run('true', timeout=timeout)
+            run.assert_called_once()
 
     def test_ssh_text_and_diagnostics(self):
         cmd = [sys.executable, '-c', 'import os; os.write(1, bytes([255])); '
                'os.write(2, b"ssh error\\n"); raise SystemExit(255)']
         with patch.object(vmkit.SshConsole, '_ssh', return_value=cmd), \
                 patch.object(sys, 'stderr', io.StringIO()) as err:
-            self.assertEqual(vmkit.SshConsole('host').run('true'), ('\ufffd', 255))
+            ssh = vmkit.SshConsole('host')
+            result = ssh.run(['true'])
+            self.assertEqual((result.args, result.stdout, result.returncode), (['true'], '\ufffd', 255))
+            self.assertEqual(result.stderr, 'ssh error\n')
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                ssh.run('true', check=True)
+            self.assertEqual(error.exception.stderr, 'ssh error\n')
             self.assertEqual(err.getvalue(), '')
-            for flags, rc in [((), 0), (('--check',), 255)]:
-                self.assertEqual(self.cli('--ssh', *flags, 'host', 'true'), (rc, '\ufffd\n[rc=255]\n'))
-            self.assertEqual(err.getvalue(), 'ssh error\n' * 2)
+            self.assertEqual(self.cli('--ssh', 'host', '--', 'true'), (255, '\ufffd'))
+            self.assertEqual(err.getvalue(), 'ssh error\n')
 
-    @patch.object(vmkit, '_exec_serial', return_value=('\ufffd', 37))
-    def test_stdout_encoding_error(self, serial):
+    @patch.object(vmkit, 'SshConsole')
+    def test_stdout_encoding_error(self, ssh):
+        ssh.return_value.run.return_value = subprocess.CompletedProcess([], 37, '\ufffd', '')
         with patch.object(sys, 'stdout', io.TextIOWrapper(io.BytesIO(), encoding='ascii')), \
-                patch.object(sys, 'stderr', io.StringIO()) as err:
-            self.assertEqual(vmkit._compat_exec('sock', 'true', check=True), 125)
+                patch.object(sys, 'stderr', io.StringIO()) as err, \
+                patch.object(sys, 'argv', ['vmkit', 'exec', '--ssh', 'host', '--', 'true']):
+            self.assertEqual(vmkit._cli(), 125)
             self.assertIn('stdout (rc=37)', err.getvalue())
-        serial.assert_called_once_with('sock', 'true')
 
     def test_broken_pipes(self):
-        # Real buffered pipes: a failed shutdown flush can override sys.exit.
-        for stream, args, rc in [('stdout', ['--check', 'sock', 'true'], 37),
-                                 ('stderr', ['vm', '--', 'true'], 124),
-                                 ('stderr', ['vm', 'true'], 125)]:
+        for stream, target, rc in [('stdout', 'ok', 37), ('stderr', 'vm', 124), ('stderr', 'bad', 125)]:
+            args = [target, '--', 'true']
             code = """import sys, vmkit
 from unittest.mock import patch
-with patch.object(vmkit, '_exec_serial', return_value=('ok', 37),
-                  side_effect=OSError('socket') if sys.argv[2] == 'vm' else None), \\
-     patch.object(vmkit, '_attached_guest', side_effect=vmkit.Timeout('boot')):
+with patch.object(vmkit, '_attached_guest') as attach:
+    attach.side_effect = {'vm': vmkit.Timeout('boot'), 'bad': OSError('socket')}.get(sys.argv[2])
+    result = attach.return_value.__enter__.return_value.run.return_value
+    result.stdout, result.returncode = 'ok', 37
     sys.exit(vmkit._cli())
 """
             reader, writer = os.pipe()
@@ -111,51 +123,36 @@ with patch.object(vmkit, '_exec_serial', return_value=('ok', 37),
 
     @patch.object(vmkit, "Console")
     @patch.object(vmkit, "login_alpine")
-    @patch.object(vmkit, "run_cmd", return_value=("failed", 42))
-    def test_serial(self, run, login, console):
-        for args, rc in [(("sock", "false"), 0), (("--check", "sock", "false"), 42),
-                         (("sock", "false", "--check"), 42)]:
-            with self.subTest(args=args):
-                console.reset_mock()
-                self.assertEqual(self.cli(*args), (rc, "failed\n[rc=42]\n"))
-                console.return_value.close.assert_called_once_with()
-                run.assert_called_with(console.return_value, "false", timeout=30)
+    @patch.object(vmkit, 'Guest')
+    def test_socket(self, guest, login, console):
+        run = guest.return_value.run
+        run.return_value = subprocess.CompletedProcess([], 42, 'failed')
+        self.assertEqual(self.cli('--socket', './-s.sock', '--', 'false'), (42, 'failed'))
+        console.assert_called_once_with('./-s.sock')
+        run.assert_called_once_with(['false'], timeout=30)
+        console.return_value.close.assert_called_once_with()
 
-    @patch.object(vmkit, "Console")
-    @patch.object(vmkit, "login_alpine", side_effect=vmkit.Timeout("boot"))
-    def test_serial_timeout(self, login, console):
-        for args in [(), ("--check",)]:
-            console.reset_mock()
-            with patch.object(sys, 'stderr', io.StringIO()):
-                self.assertEqual(self.cli(*args, 'sock', 'true'), (124, ''))
-            console.return_value.close.assert_called_once_with()
-
-
-    @patch.object(vmkit, '_exec_serial', return_value=('ok', 0))
-    def test_dispatch(self, serial):
-        for args in [('cmd', '--'), ('--dir',), ('--timeout',)]:
-            self.assertEqual(self.cli('a.sock', *args)[0], 0)
-            serial.assert_called_with('a.sock', args[0])
-        self.assertEqual(self.cli('-s.sock', 'true')[0], 0)
-        serial.assert_called_with('-s.sock', 'true')
-        serial.reset_mock()
+    @patch.object(vmkit, 'Console')
+    @patch.object(vmkit, 'SshConsole')
+    def test_reject_before_connect(self, ssh, console):
         with patch.object(sys, 'stderr', io.StringIO()):
-            for option in ('--tiemout', '--dri', '--check'):
-                with self.assertRaises(SystemExit) as exc:
-                    self.cli('dev', option, '--', 'true')
+            for args in [('a.sock', 'true'), ('--ssh', 'host', 'uname -r'),
+                         ('--socket', '--ssh', 'host', '--', 'true'),
+                         ('--socket', 'sock', '--dir', 'tmp', '--', 'true'),
+                         ('dev', '--port', '22', '--', 'true'), ('dev', 'ignored', '--', 'true'),
+                         ('dev', '--time', '9', '--', 'true'), ('dev', '--check', '--', 'true')]:
+                with self.subTest(args=args), self.assertRaises(SystemExit) as exc:
+                    self.cli(*args)
                 self.assertEqual(exc.exception.code, 2)
-            for arg, rc in [('--help', 0), ('-h', 0), ('--dir=tmp', 2), ('--timeout=3', 2)]:
-                with self.assertRaises(SystemExit) as exc:
-                    self.cli('dev', arg)
-                self.assertEqual(exc.exception.code, rc)
-        serial.assert_not_called()
+        console.assert_not_called()
+        ssh.assert_not_called()
 
     @patch.object(vmkit, 'SshConsole')
     def test_ssh_errors(self, ssh):
         with patch.object(sys, 'stderr', io.StringIO()):
             for error, rc in [(OSError('ssh'), 125), (vmkit.Timeout('ssh'), 124)]:
                 ssh.return_value.run.side_effect = error
-                self.assertEqual(self.cli('--ssh', 'host', 'true'), (rc, ''))
+                self.assertEqual(self.cli('--ssh', 'host', '--', 'true'), (rc, ''))
 
 
 if __name__ == "__main__":
