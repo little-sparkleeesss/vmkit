@@ -210,166 +210,175 @@ python3 vmkit.py gc --json
 
 这些命令默认使用 `logs`，可用 `--dir DIR` 指定同一个可信、仅本用户可写的目录。不要修改、移动 `NAME.vmkit.json` 或覆盖盘，不要在运行中重建 base。`up` 和 `down` 使用目录互斥锁，并发冲突时请稍后重试。`down` 依赖 Linux pidfd 和可读的 `/proc/<pid>/cmdline`，不能确认归属时会报错而非按名称清理。`down` 不用于 `launch` 创建的 VMGroup。
 
-## 如何复用(他处使用)
-vmkit 是单文件库,三种方式任选:
-- **拷贝** `vmkit.py` 到你的项目,`import vmkit` 即可;
-- 把本目录加入 `PYTHONPATH`(或 `sys.path.insert`),再 `import vmkit`;
-- 或作为 **git submodule** 引入(见各项目自身说明)。
+## 在其他项目中使用
 
-## 配置(.env)
-机器/敏感配置(如 ISO 路径)经 `.env` 提供,**不入库**:
-1. `cp .example.env .env`,填入本机实际值;
-2. vmkit **导入时自动**从 CWD 向上查找 `.env` 并加载(`os.environ.setdefault`,不覆盖已 export 的变量)。
+最简单的方式是把 `vmkit.py` 复制到项目根目录。这样既能运行 `python3 vmkit.py`，也能在同目录的测试脚本里 `import vmkit`。如果多个项目需要共用同一份代码，可以把 vmkit 所在目录加入 `PYTHONPATH`，或用 Git 子模块固定版本。
 
-可配置项(见 `.example.env`):
-- `VMKIT_ISO` -- Alpine virt ISO 路径(`build_base` **必填**)。
-- `VMKIT_APK_REPOS` -- apk 源 URL 列表(逗号或空白分隔);缺省 USTC v3.24 main+community。
-  换镜像/版本改这里(URL 含版本号,换版本改版本号)。常用镜像(官方/USTC/阿里/清华)见 `.example.env` 注释。
+**从哪个目录运行很重要。** `images/` 和 `logs/` 默认相对于当前工作目录，而不是 `vmkit.py` 所在目录。镜像描述里的相对路径则以 `image.json` 所在目录为准。
 
-也可直接 `export` 这些变量;`.env` 仅在变量未设置时补值。
+### 配置 Alpine 构建环境
 
-## 底层能力
-- **构建 base 镜像**(`build_base`):**可插拔发行版构建器**(`register_builder(distro, fn)` 注册;
-  `build_base(distro="alpine", **kw)` 分发,缺省 alpine=旧行为)。
-  - `build_alpine`(注册名 `alpine`,引用实现):live ISO -> `setup-disk -m sys` -> `apk add --root` 装包 ->
-    烘焙 ttyS0 autologin + tun + 任意文件。raw 盘。
-  - `build_fedora_cloud`(注册名 `fedora-cloud`):下载 Fedora cloud qcow2 + cloud-init seed + SSH provision 后关机。
-- **QEMU VM**(`QemuVM`,已泛化,全部可选参数缺省=旧行为):
-  - 盘:`[path,...]`(raw)或 `[{"path","format","if","index",...}]` 混合;**qcow2 覆盖盘**由 QEMU 自动读 backing。
-  - 机器:`machine="q35"` 等;`-enable-kvm/-cpu/-display/-no-reboot/-boot` 可配。
-  - 串口:`serial="file:/x.log"`/`"none"` 或缺省 unix socket(`serial_sock`)。
-  - 网络:`nics[].hostfwd` 追加进 user netdev(**hostfwd 进 SSH**);仍支持 `socket,mcast` 虚拟总线。
-  - 生命周期:`daemonize=True, pidfile=...`(经 `-daemonize -pidfile`,kill/status 读 pidfile)。
-  - `QemuVM.from_spec(name, dict)` 从 dict 构造。
-- **通用辅助**:`create_overlay()`(qcow2 写时复制覆盖盘)、`port_free()`(hostfwd 端口预检)、
-  `QemuVM` 上下文管理器与 `wait_exit()`、`SshConsole.reboot_and_wait()`(重启→等掉线→回连→校验)、
-  `provision_cloud_vm()`(起 cloud 镜像 VM + SSH provision + 关机清理)。
-- **日志过滤**:内置 `logfilter()` 函数与 `vmkit.py logfilter` 子命令,合并 `\r` 进度条重绘、按等级过滤、给结果标记着色。
-- **起 N 个 VM**(`VMGroup`):从 base 稀疏克隆,挂虚拟 L2 总线/显式 MAC。仍可用。
-- **编排**(两种并存):
-  - 串口 `Console`/`login_alpine`/`run_cmd`:unix-socket,expect/send,marker 取 rc,去回显。OS 无关。
-  - **SSH `SshConsole`**:`connect/run/scp_send/scp_recv`(hostfwd 进 guest sshd);`strict_host_checking`
-    默认 True,仅对一次性测试 VM 显式关。
-- **生命周期**:`VMGroup.launch/stop`;`QemuVM` 单 VM 亦可。
+只运行已有镜像时，无需设置以下变量。需要反复构建时，可以把本机配置写入 `.env`。仓库提供了[配置模板](.example.env)，请勿提交实际的 `.env`。
 
-## 底层 API 片段（按需选用）
+| 变量 | 用途 | 默认值 |
+|---|---|---|
+| `VMKIT_ISO` | Alpine virt ISO 路径，也可直接传 `build_base(iso=...)` | 无，构建 Alpine 时必须提供其中一种 |
+| `VMKIT_APK_REPOS` | apk 仓库 URL，多个地址用逗号或空白分隔 | USTC 的 Alpine v3.24 `main` 和 `community` |
+
+vmkit 在导入时从当前工作目录向上查找 `.env`，不覆盖已经导出的环境变量。更换 Alpine 版本时，记得检查仓库 URL 中的版本号是否与 ISO 匹配。
+
+## 什么时候需要底层接口？
+
+大多数测试用 `run`、`up` 或 `lab()` 就够了。需要控制虚拟硬件、连接已有 VM，或维护旧脚本时，再选择下面的接口。
+
+| 任务 | Python 接口 | CLI 入口 |
+|---|---|---|
+| 构建或定制基础镜像 | `build_base()`、`register_builder()` | `build`、`provision-cloud` |
+| 指定磁盘、网卡、启动参数或虚拟设备 | `QemuVM`、`create_overlay()` | `qemu start`、`qemu status`、`qemu stop` |
+| 连接已有串口或 SSH 服务 | `Console`、`SshConsole` | `exec`、`ssh wait`、`ssh wait-drop` |
+| 从同一块 raw 盘克隆多台 VM | `VMGroup` | `launch`、`stop` |
+| 过滤串口日志和进度输出 | `logfilter()` | `logfilter brief`、`logfilter normal`、`logfilter verbose` |
+
+### 定制基础镜像
+
+如果每次测试都要安装同一组软件，可以在[构建第一个镜像](#从-iso-构建第一个镜像)时把包名加入 `packages`。要把宿主机上的可执行文件放进镜像，使用 `bake_files`，每一项依次是宿主机源文件和 Guest 目标路径。
+
 ```python
 import vmkit
-# 构建 base(Alpine;iso 取自 $VMKIT_ISO/.env 或传 iso=)
-vmkit.build_base(out_raw="disks/base.raw", packages=["frr","dnsmasq"],
-                 bake_files=[("/path/to/bin","/usr/local/bin/bin")])
-# 或 Fedora cloud(演示可插拔构建器)
-vmkit.build_base(distro="fedora-cloud", out_qcow2="disks/base.qcow2", release=44)
-# 注册自定义发行版构建器
-def my_builder(*, out_img, **kwargs): ...
-vmkit.register_builder("myos", my_builder)
-# 起一组 VM
-g = vmkit.VMGroup("disks/base.raw", "disks", "logs")
-g.launch({"vm1": {"mem":256,"smp":1,"nics":[("socket,id=lan,mcast=230.0.0.1:1234","52:54:00:00:00:01")]}})
-# 串口跑命令
-con = vmkit.Console("logs/vm1.sock"); con.connect(); vmkit.login_alpine(con)
-out, rc = vmkit.run_cmd(con, "uname -a")   # out 已去命令回显
-g.stop()
-# 泛化 QemuVM:qcow2 覆盖盘 + hostfwd + q35 + daemonize/pidfile
-vm = vmkit.QemuVM("v", disks=[{"path":"/tmp/ovl.qcow2","format":"qcow2"}],
-                  nics=[{"netdev":"user,id=n0","hostfwd":"hostfwd=tcp:127.0.0.1:2222-:22"}],
-                  machine="q35", daemonize=True, pidfile="/tmp/v.pid",
-                  serial="file:/tmp/v.serial")
-vm.start(); vm.is_alive(); vm.kill()
-# 上下文管理器:退出自动 kill
-with vmkit.QemuVM("v2", disks=[...]) as vm2:
-    vm2.start(); ...
-# 通用辅助
-vmkit.create_overlay("disks/base.qcow2", "disks/ovl.qcow2")
-vmkit.port_free("127.0.0.1", 2222)          # True=可绑定
-out, rc = vmkit.provision_cloud_vm(out_qcow2="disks/base.qcow2", host_port=2222,
-                                   ssh_user="zfsbuild", seed_iso="seed.iso",
-                                   provision_script="provision.sh")
-# SSH 编排(hostfwd 进 guest sshd;strict_host_checking 默认 True)
-s = vmkit.SshConsole("127.0.0.1", port=2222, user="zfsbuild",
-                     keyfile="/k", strict_host_checking=False)
-s.connect(); out, rc = s.run("uname -r"); s.scp_send("/a", "/tmp/a")
-s.reboot_and_wait(verify="uname -r")
+
+vmkit.build_base(
+    out_raw="disks/network.raw",
+    packages=["iproute2", "dnsmasq"],
+    bake_files=[("./build/app", "/usr/local/bin/app")],
+)
 ```
 
-## 底层 CLI 和兼容接口
-```bash
-python3 vmkit.py exec <sock> '<cmd>'     # 串口(旧接口,向后兼容)
-python3 vmkit.py exec --ssh [--port] [--user] [--key] [--insecure] <host> '<cmd>'
-python3 vmkit.py qemu start <name> <spec.json>   # 起 VM(spec 字段同 QemuVM)
-python3 vmkit.py qemu stop <name> [--pidfile]
-python3 vmkit.py qemu status <name> [--pidfile]  # exit 0=running 1=stopped
-python3 vmkit.py launch <group.json>     # 起一组 VM
-python3 vmkit.py stop <group.json>
-python3 vmkit.py build <distro> <spec.json>      # 分发 build_base
-python3 vmkit.py provision-cloud <spec.json>     # 起 cloud 镜像 VM 跑 provisioning
-python3 vmkit.py logfilter <brief|normal|verbose> < log   # 终端日志分级过滤
-python3 vmkit.py status [--dir DIR]      # 扫 *.pid 列运行中 VM
+**构建会替换输出磁盘**，请使用未被占用的新路径。Alpine 构建器在 `setup-disk` 完成后向目标系统安装额外软件包、复制文件并配置串口自动登录。构建期间使用 QEMU 用户态网络，与 `run` 默认无网卡的环境不同。
+
+使用 Fedora Cloud 时，`build_base(distro="fedora-cloud", ...)` 下载 qcow2 镜像，通过 cloud-init 和 SSH 配置系统。已有云镜像可以直接用 `provision_cloud_vm()`。制作 NoCloud 引导盘需要 `mkisofs` 或 `genisoimage`。这条路径使用 SSH，不适用前面的 Alpine 串口登录流程。
+
+从 CLI 调用时，`build` 的 JSON 文件填写对应构建器的参数，`provision-cloud` 的 JSON 文件填写 `provision_cloud_vm()` 的参数。它们和 `run` 使用的 `image.json` 用途不同。
+
+### 自定义 QEMU 配置
+
+`QemuVM` 直接使用传入的磁盘，不会自动创建覆盖盘。下面的示例从已配置的 `alpine` 镜像创建临时覆盖盘，指定 `q35` 机型，登录后读取内核版本。退出时先关闭串口和 VM，再删除临时目录。
+
+```python
+from contextlib import closing
+from tempfile import TemporaryDirectory
+import vmkit
+
+image = vmkit.load_image("alpine")
+with TemporaryDirectory() as work:
+    disk = vmkit.create_overlay(
+        image["disk"], f"{work}/test.qcow2", backing_format=image["format"]
+    )
+    sock = f"{work}/serial.sock"
+    with vmkit.QemuVM(
+        "test",
+        disks=[{"path": disk, "format": "qcow2"}],
+        serial_sock=sock,
+        machine="q35",
+        extra=["-nic", "none"],
+    ) as machine:
+        machine.start()
+        with closing(vmkit.Console(sock)) as console:
+            console.connect()
+            vmkit.login_alpine(console, wake=False)
+            output, rc = vmkit.run_cmd(console, "uname -r")
+            print(output)
+            raise SystemExit(rc)
 ```
 
-按名称执行 `exec NAME [--dir DIR] [--timeout N] -- COMMAND [ARG ...]` 与 `cp` 连接同一个 Alpine 串口，默认 `logs/NAME.sock`，不创建或停止 VM。命令默认限时 30 秒，超时只停止等待，不保证 guest 中的命令已停止。`--` 后按 argv 传递，stdout 只包含命令的串口输出，退出码跟随 guest，等待超时返回 124，基础设施错误返回 125。
+`QemuVM.from_spec(name, spec)` 接受同样的配置字段。磁盘路径字符串默认表示 raw 盘，qcow2 盘需明确指定格式。要传入额外设备或启动参数，可以使用 `extra`。手动配置多张网卡时，每张卡都要有唯一的 MAC 地址，每段写足两位十六进制数，例如 `52:54:00:00:00:0a`。
+
+如果需要分多次调用 CLI 管理同一台 QEMU，请在 `spec.json` 中设置 `"daemonize": true` 和独立的 `pidfile`。以下示例假定配置中的 PID 文件为 `logs/test.pid`：
 
 ```bash
-python3 vmkit.py exec vm1 -- uname -r
-python3 vmkit.py exec vm1 --dir runs/test1/logs --timeout 60 -- sh -c 'ip link && ip route'
+python3 vmkit.py qemu start test spec.json
+python3 vmkit.py qemu status test --pidfile logs/test.pid
+python3 vmkit.py qemu stop test --pidfile logs/test.pid
 ```
 
-旧的 socket 路径和 SSH 形式默认打印命令输出和 `[rc=N]`，收到命令结果后退出码为 `0`。CI 请使用 `--check`，输出格式不变，但退出码跟随串口命令或 SSH 客户端。`--check` 也会透传 SSH 连接失败的退出码。
+`qemu status` 返回 `0` 表示进程在运行，返回 `1` 表示已停止。`status --dir logs` 按 PID 文件列出进程；查看 `up` 创建的实例请用 `ps`。
+
+### 连接已有 VM
+
+使用 `up` 创建的实例，建议按名称执行命令。`--` 后的参数会原样传给 Guest，退出码跟随命令。`--timeout` 默认 30 秒，超时返回 `124`，只停止等待，不保证 Guest 中的命令已经停止。
+
+```bash
+python3 vmkit.py exec dev -- uname -r
+python3 vmkit.py exec dev --dir runs/test1/logs --timeout 60 -- sh -c 'ip link && ip route'
+```
+
+只有串口路径或 SSH 地址时，使用下面的形式。SSH 示例假定 Guest 的 22 端口已转发到宿主机的 `127.0.0.1:2222`，并已配置登录身份和主机密钥。
 
 ```bash
 python3 vmkit.py exec --check logs/vm1.sock 'test -e /dev/net/tun'
+python3 vmkit.py ssh wait --port 2222 --user tester --timeout 60
 python3 vmkit.py exec --ssh --check --port 2222 --user tester 127.0.0.1 'uname -r'
 ```
 
-### VMGroup 运行目录与清理
+**这两种兼容形式在 CI 中要加 `--check`。** 直接指定串口路径或使用 `exec --ssh` 时，默认打印命令输出和 `[rc=N]`，收到命令结果后返回 `0`。加上 `--check` 后输出格式不变，退出码跟随串口命令或 SSH 客户端。
 
-`launch` 和 `stop` 使用同一份 `group.json`，从同一工作目录执行。例如：
+在 Python 中，`Console` 提供 `expect()` 和 `sendline()`，可用于编写其他发行版的登录流程。`SshConsole` 默认校验主机密钥，支持 `connect()`、`run()`、`reboot_and_wait()`，以及已有的 `scp_send()` 和 `scp_recv()`。这些 SSH 接口与 `vmkit.py cp` 的 Virtio Serial 通道相互独立。
+
+### 维护已有的 VMGroup 脚本
+
+新写多机网络测试时，优先使用[临时多机实验室](#临时多机实验室)。如果已有脚本使用 `VMGroup`，可以继续用 `launch` 和 `stop` 管理。`launch` 从 raw 基础盘为每个节点创建稀疏副本，不使用 `up` 的实例状态。
+
+例如，将以下配置保存为 `group.json`，并把 `base_raw` 改成实际的磁盘路径：
 
 ```json
 {
-  "base_raw": "disks/base.raw",
+  "base_raw": "images/alpine/base.raw",
   "disks_dir": "runs/test1/disks",
   "logs_dir": "runs/test1/logs",
   "vms": {"vm1": {"nics": []}}
 }
 ```
 
-每组使用独立、可信且仅本用户可写的运行目录。已有同名磁盘、串口或组状态时拒绝启动，不自动覆盖。`launch` 等待每台 VM 建立串口，不代表系统已登录。部分启动失败时回滚已创建的资源。`stop` 可重复执行，保留 QEMU 日志。
+在同一工作目录下使用同一份配置启动和停止：
 
-`logs_dir/vms.pid` 仍为每行 `name pid`，另有 `vms.json` 记录进程 UUID 和文件身份。跨进程清理需要 Linux pidfd 支持和可读的 `/proc/<pid>/cmdline`。身份不符、无法停止或无法清理时会报错并保留状态，排查后用原配置重试 `stop`。请勿编辑或移动运行目录。旧版运行组只有 `vms.pid`，请在升级前用原版本停止并核查残留文件，不能只凭 PID 判定进程归属。
+```bash
+python3 vmkit.py launch group.json
+python3 vmkit.py stop group.json
+```
 
-## 默认值(可覆盖)
-- **ISO**:`$VMKIT_ISO`(.env 或 export)或 `build_base(iso=...)`,**必填**(无默认机器路径)。
-- apk 源:`$VMKIT_APK_REPOS` 覆盖;缺省 USTC v3.24 main+community。换版本改 URL 版本号,常用镜像见 `.example.env`。
-- 网络:`socket,mcast` 虚拟总线(L2 hub,转发所有帧含多播);构建期用 slirp(静态 `10.0.2.15`,host=`10.0.2.2`)。
+- 每组使用独立、可信且仅当前用户可写的目录。同名磁盘、串口或组状态已存在时，`launch` 会拒绝启动。
+- `launch` 等待串口建立，不保证 Guest 已登录。部分启动失败时会尝试回滚。`stop` 可以重复执行，保留 QEMU 日志。
+- `vms.pid` 每行记录 `name pid`，`vms.json` 用于核对进程和文件归属。跨进程清理需要 Linux pidfd 支持和可读的 `/proc/<pid>/cmdline`。无法确认归属时会保留状态，排查后可用原配置重试 `stop`。
 
-## 通用踩坑(已内置处理,供他场景参考)
-- **`setup-disk -m sys` 的 lbu overlay 不带 `/etc/apk/world` 额外包** -> 包改 `apk add --root /mnt` 后装;
-  非 /etc 文件(如二进制)同理由 `bake_files` post-copy(lbu 只备份 /etc)。
-- busybox `pkill -x <name>` 常失效(用 `kill -9 $(pidof <name>)`);busybox getty 无 `-a` 自动登录
-  (用 `getty -n -l /etc/autologin.sh` + `exec /bin/login -f root`);`udhcpc` 前台挂起(构建期静态配 slirp)。
-- **串口驱动**:`re.search(bytearray)` 的 group 别名到原 buffer,`del` 后失效变空 -> 须在 `bytes(buf)` 副本上 search。
-- **OSPFv3 等需唯一链路本地**:多 VM 默认 MAC 碰撞 -> fe80:: DAD 失败 -> 给每 NIC 显式 MAC。
-  且 QEMU 拒绝单字符十六进制段(`52:54:00:00:00:a` 非法),必须两位(`52:54:00:00:00:0a`)。
-- **非 Alpine 发行版**:`login_alpine` 是 Alpine 登录流程;其他发行版需自行实现等价的 `login_*`。
-  串口驱动(`Console`/`run_cmd`)本身 OS 无关。
+如果旧版运行目录只有 `vms.pid`，请在升级前用原版本停止 VM 并核查残留文件。不要手动修改或移动正在使用的运行目录。
 
-## CI 取消与实机回归
+## CI 与本地开发
 
-取消任务时向 `run` 进程发送 SIGTERM 或 SIGINT，并预留清理时间。CLI 在下一个检查点取消，正常清理后分别返回 143 或 130，JSON 的 `error.code` 为 `cancelled`。SIGKILL 无法触发清理。Python 上下文不接管调用方的信号处理。
+### 取消正在运行的测试
+
+取消任务时，向 `run` 进程发送 SIGTERM 或 SIGINT，并预留清理时间。正常清理后分别返回 `143` 或 `130`，JSON 中的 `error.code` 为 `cancelled`。SIGKILL 无法触发清理。Python 上下文不接管调用方的信号处理。
+
+### 运行实机回归测试
 
 实机测试默认跳过。准备好 `alpine` 串口镜像后，在项目根目录运行：
 
 ```bash
 VMKIT_TEST_IMAGE=alpine python3 tests/test_kvm.py -v
-# 同时测试只读共享时，需要 virtiofsd
+```
+
+如果宿主机还安装了 `virtiofsd`，可同时测试只读共享：
+
+```bash
 VMKIT_TEST_IMAGE=alpine VMKIT_TEST_VIRTIOFS=1 python3 tests/test_kvm.py -v
 ```
 
-测试并发文件往返、非零退出、超时及取消，检查临时资源与日志，并比较测试前后的 base SHA-256。测试期间不要重建镜像。
+测试覆盖文件往返、并发隔离、实例重启、命令超时和取消清理。测试前后会比较基础镜像的 SHA-256，期间不要重建镜像。
 
-## 开发:pre-commit 钩子
-自包含、零外部依赖(bash + python3 标准库),随仓库版本管理(`hooks/`):
-- 检测项:空白错误 / Python 语法(`ast.parse`,不落 `__pycache__`)/ 密钥 / 冲突标记 / 文件尾换行,仅扫暂存新增行。
-- 启用:`bash hooks/install.sh`(`core.hooksPath=hooks`,幂等);跳过:`git commit --no-verify`。
-- merge/rebase 进行中自动跳过(冲突标记为合法内容)。
+### 启用提交前检查
+
+在本仓库开发时，可以选择启用随仓库提供的 Git 钩子。它只需要 Bash 和 Python 标准库。
+
+```bash
+bash hooks/install.sh
+```
+
+安装脚本将当前仓库的 `core.hooksPath` 设为 `hooks`。提交前会检查空白错误、Python 语法、疑似密钥、冲突标记和文件末尾换行。合并或变基期间会自动跳过。
