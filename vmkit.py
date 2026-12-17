@@ -14,7 +14,7 @@
 from __future__ import annotations
 import base64, fcntl, json, math, stat, uuid
 from contextlib import contextmanager, ExitStack
-import os, re, select, socket, subprocess, time, signal, shutil, shlex, tempfile, urllib.parse, sys, hashlib
+import errno, os, re, select, socket, subprocess, time, signal, shutil, shlex, tempfile, urllib.parse, sys, hashlib
 from datetime import datetime, timezone
 
 # ---- .env 加载(机器/敏感配置;不覆盖已 export 的环境变量)----
@@ -197,26 +197,53 @@ class Console:
         self.buf = bytearray()
         self.log = open(log_path, "ab") if log_path else None
         self._startup_check = None
+        self._eof = False
 
     def connect(self, timeout: float = 30.0):
         deadline = time.monotonic() + timeout
+
         while True:
             if self._startup_check:
                 self._startup_check()
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                s.connect(self.sock_path)
                 s.setblocking(False)
+                try:
+                    s.connect(self.sock_path)
+                except BlockingIOError as error:
+                    # AF_UNIX EAGAIN means the queue is full, not a pending connection.
+                    if error.errno not in (errno.EINPROGRESS, errno.EALREADY):
+                        raise
+                    while True:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            raise Timeout(f"timeout connecting to {self.sock_path}")
+                        if select.select([], [s], [], min(left, 0.05))[1]:
+                            code = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                            if code:
+                                raise OSError(code, os.strerror(code))
+                            break
+                        if self._startup_check:
+                            self._startup_check()
             except BaseException as error:
                 s.close()
-                if not isinstance(error, (FileNotFoundError, ConnectionRefusedError)) or time.monotonic() > deadline:
+                busy = isinstance(error, BlockingIOError) and error.errno == errno.EAGAIN
+                if not busy and not isinstance(error, (FileNotFoundError, ConnectionRefusedError)):
                     raise
-                time.sleep(0.1)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    if busy:
+                        raise Timeout(f"timeout connecting to {self.sock_path}") from error
+                    raise
+                time.sleep(min(left, 0.05))
             else:
                 self.s = s
+                self._eof = False
                 return
 
     def _drain(self, timeout: float, *, first_chunk: bool = False) -> bytes:
+        if self._eof:
+            return b""
         end = time.monotonic() + timeout
         got = bytearray()
         while True:
@@ -233,6 +260,7 @@ class Console:
             except BlockingIOError:
                 continue
             if not chunk:
+                self._eof = True
                 break
             got += chunk
             if self.log:
@@ -244,7 +272,7 @@ class Console:
         return bytes(got)
 
     def read_until(self, pattern, timeout: float = 30.0) -> bytes:
-        """读到正则命中,返回命中前+命中段(并从 buf 移除)。超时抛 Timeout。"""
+        """读到正则命中,返回命中前+命中段(并从 buf 移除). 超时抛 Timeout,对端断开抛 ConnectionError."""
         if isinstance(pattern, str):
             pattern = pattern.encode("latin-1")
         rx = re.compile(pattern, re.DOTALL)
@@ -257,9 +285,12 @@ class Console:
                 matched = bytes(self.buf[: m.end()])
                 del self.buf[: m.end()]
                 return matched
-            if time.monotonic() > end:
+            if self._eof:
+                raise ConnectionError("serial connection closed while waiting for output")
+            remaining = end - time.monotonic()
+            if remaining <= 0:
                 raise Timeout(f"timeout waiting for {pattern!r}; tail={bytes(self.buf[-300:])!r}")
-            self._drain(0.5)
+            self._drain(min(0.5, remaining))
 
     def expect(self, pattern, timeout: float = 30.0) -> bytes:
         return self.read_until(pattern, timeout)
@@ -571,7 +602,8 @@ def clean(out_bytes) -> str:
 def run_cmd(con: Console, cmd: str, timeout: float = 20.0):
     """发一条命令,等到自定义 RC marker,返回 (cleaned_output_str, exitcode)。
     用时间戳 marker 防撞车。注意:必须在 bytes(con.buf) 副本上 search--
-    re.search(bytearray) 的 group 别名到原 bytearray,随后 del 会使 group 失效变空。"""
+    re.search(bytearray) 的 group 别名到原 bytearray,随后 del 会使 group 失效变空。
+    先匹配缓冲中的输出,再处理 EOF:对端断开抛 ConnectionError."""
     marker = f"__RC{int(time.monotonic() * 1000)}__"
     con.sendline(f"{cmd}; echo {marker}=$?")
     rx = re.compile((marker + r"=(\d+)").encode())
@@ -583,11 +615,14 @@ def run_cmd(con: Console, cmd: str, timeout: float = 20.0):
             del con.buf[: m.end()]
             rc = int(m.group(1)) if m.group(1) else -1
             return clean(out), rc
-        if time.monotonic() > end:
+        if getattr(con, "_eof", False) is True:
+            raise ConnectionError("serial connection closed before command completed")
+        remaining = end - time.monotonic()
+        if remaining <= 0:
             tail = bytes(con.buf[-300:])
             del con.buf[:]   # 超时:清空残留,避免污染下次 run_cmd 的输出
             raise Timeout(f"cmd timeout: {cmd!r}; tail={tail!r}")
-        con._drain(0.5)
+        con._drain(min(0.5, remaining))
 
 
 # ===================== 一次性串口 VM =====================
