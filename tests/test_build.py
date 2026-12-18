@@ -154,6 +154,26 @@ class AlpineBuildTests(unittest.TestCase):
         self.assertNotIn('step-output\n\n', output)
         self.assertEqual(subprocess.run(['sh', '-n', '-c', script], capture_output=True).returncode, 0)
 
+    def test_guest_agent_installed_and_enabled(self):
+        commands, staged, _ = self.run_build(packages=["iproute2"])
+        script = staged["post-install.sh"]
+        apk_line = next(line for line in script.splitlines()
+                        if "apk add --root /mnt --no-cache" in line)
+        self.assertEqual(apk_line.count("qemu-guest-agent"), 1)
+        self.assertIn("chroot /mnt /sbin/rc-update add qemu-guest-agent default", script)
+        self.assertIn('for m in tun virtio_console; do', script)
+        self.assertIn('grep -qx "$m" /mnt/etc/modules', script)
+        self.assertEqual(subprocess.run(['sh', '-n', '-c', script], capture_output=True).returncode, 0)
+        self.assertTrue(any('modprobe virtio_console' in cmd for cmd in commands))
+        self.assertTrue(any('virtio_console' in cmd and '/etc/modules' in cmd for cmd in commands))
+
+    def test_guest_agent_package_not_duplicated(self):
+        _, staged, _ = self.run_build(packages=["qemu-guest-agent", "iproute2"])
+        script = staged["post-install.sh"]
+        apk_line = next(line for line in script.splitlines()
+                        if "apk add --root /mnt --no-cache" in line)
+        self.assertEqual(apk_line.count("qemu-guest-agent"), 1)
+
     def test_post_install_name_collision(self):
         bake = self.root / "post-install.sh"
         bake.write_text("BAKE")

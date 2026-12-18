@@ -50,14 +50,22 @@ vmkit 是**单文件、零依赖**的 Python 库(`vmkit.py`),在 Linux host 上�
    盘稀疏克隆 `cp --sparse=always`,挂 `socket,mcast` 虚拟 L2 总线转发所有帧含多播,镜像真实硬件;给每 NIC 显式 MAC;
    记 `logs/vms.pid`)。无 mgmt NIC。
 3. **串口操作无头 VM**:`Console`(unix-socket,expect/send)+ `login_alpine`(Alpine 登录流程,兼容 base autologin
-   与 live ISO)+ `Console.run()`(按随机标记提取结果,返回 CompletedProcess)。
+   与 live ISO)+ `Console.run()`(按随机标记提取结果,返回 CompletedProcess)。串口 VM(`vm()`/`up`)同时挂
+   `vmkit.transfer` 数据端口和 `org.qemu.guest_agent.0` QGA 端口;`Guest.put/get` 优先经 QGA `guest-exec`
+   控制、数据仍走 `vmkit.transfer`,无 QGA/不支持 `guest-exec` 时回退到 `ttyS0` 控制路径。主机侧用 flock
+   串口锁(`<name>.sock.lock`,exec/reboot 非阻塞,cp 回退阻塞)和 QGA 锁(日志目录 `qga.lock`,传输串行化)
+   协调并发,等待进度只写 stderr 且受 `VMKIT_PROGRESS=auto|always|never` 控制。
 
 `VMGroup.stop` 仅按本组实际起过的 VM 名 + pidfile 兜底清理(不含任何用例专属名),可安全用于任意 VM 命名。
 
 ## 关键约束/踩坑(改代码前必读)
 
 - **`setup-disk -m sys` 的 lbu overlay 不带额外包**:自定义包必须 setup-disk 之后 `apk add --root /mnt` 装;
-  非 /etc 文件(二进制)经 `bake_files` post-copy(lbu 只备份 /etc)。
+  非 /etc 文件(二进制)经 `bake_files` post-copy(lbu 只备份 /etc)。`build_alpine` 会自动加入
+  `qemu-guest-agent` 并 chroot 启用其 OpenRC 服务,同时把 `tun`/`virtio_console` 写入目标 `/etc/modules`。
+- **QGA 是单客户端通道**:主机侧 `qga.lock` 必须覆盖探测和整个 `guest-exec`/状态轮询;agent 模式不触碰
+  `ttyS0`,串口回退/exec/reboot 仍由 `<name>.sock.lock` 串行化。QGA `guest-exec` 无 tty、输出退出后才
+  返回且有捕获上限,只用于控制脚本和诊断,不能当数据面。
 - 串口命令在不可变的 `bytes` 上提取结果，结束标记必须包含完整退出码和换行。
 - **每 NIC 必须显式 MAC 且为两位十六进制段**:多 VM 默认 MAC 碰撞 -> fe80:: DAD 失败 -> OSPFv3 等链路本地
   协议起不来;且 QEMU 拒绝单字符段(如 `52:54:00:00:00:a`,已实测),必须 `52:54:00:00:00:0a`。
@@ -66,6 +74,8 @@ vmkit 是**单文件、零依赖**的 Python 库(`vmkit.py`),在 Linux host 上�
 - **非 Alpine 发行版**:`login_alpine` 是 Alpine 登录流程;其他发行版需自行实现等价 `login_*`(`Console.run()`
   本身 OS 无关)。
 - **`.env` 语义**:`os.environ.setdefault`,不覆盖已 export 的变量;从 CWD 向上查找。
+- **等待反馈不污染输出**:stdout 从不写进度;stderr 进度默认仅在 TTY 且等待超过阈值后显示,用 `\r` 刷新并
+  以 `\r\x1b[K` 清除;`VMKIT_PROGRESS=always` 在非 TTY 输出单行提示,`never` 静默。
 
 ## 环境要求
 

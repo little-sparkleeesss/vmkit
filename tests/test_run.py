@@ -1,6 +1,7 @@
 """Disposable VM tests using mocked QEMU, overlay creation and serial I/O."""
 import base64
 import io
+import os
 import json
 from pathlib import Path
 import re
@@ -57,10 +58,12 @@ class RunTests(unittest.TestCase):
         for i, arg in enumerate(cmd[:-1]):
             if arg == "-chardev":
                 spec = cmd[i + 1]
-                if spec.startswith(("socket,id=vmkit_uart,", "socket,id=transfer,")) and "path=" in spec:
+                if spec.startswith(("socket,id=vmkit_uart,", "socket,id=transfer,",
+                                    "socket,id=qga,")) and "path=" in spec:
                     sockets.append(spec.split("path=", 1)[1].split(",", 1)[0])
         self.assertTrue(sockets, f"expected a Unix socket file chardev: {cmd}")
-        self.assertEqual(len(set(sockets)), 2, cmd)
+        self.assertEqual(len(set(sockets)), 3, cmd)
+        self.assertIn('virtserialport,chardev=qga,name=org.qemu.guest_agent.0', cmd)
 
     def cli(self, *args):
         with patch.object(sys, "argv", ["vmkit.py", "run", "demo", "--timeout", "7", "--", *args]):
@@ -546,6 +549,19 @@ class RunTests(unittest.TestCase):
         self.assertIn("login failed", self.err.getvalue())
         self.proc.wait.assert_called_once()
         self.assertLogsOnly()
+
+    def test_failure_cleanup_removes_qga_and_transfer_sockets(self):
+        def create_sockets(machine, con):
+            directory = os.path.dirname(con.sock_path)
+            for name in ('transfer.sock', 'qga.sock'):
+                Path(directory, name).write_bytes(b'')
+
+        self.login.side_effect = create_sockets
+        with self.assertRaisesRegex(RuntimeError, 'boom'):
+            with vmkit.vm('demo'):
+                raise RuntimeError('boom')
+        self.assertLogsOnly()
+        self.assertFalse(list(self.root.rglob('*.sock')))
 
     def test_failed_cleanup_keeps_disk(self):
         self.proc.wait.side_effect = subprocess.TimeoutExpired("qemu", 5)

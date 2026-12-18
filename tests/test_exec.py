@@ -1,4 +1,5 @@
 """CLI exec regression tests without a VM, socket or SSH connection."""
+from contextlib import nullcontext
 import io
 import os
 import subprocess
@@ -18,10 +19,16 @@ class ExecTests(unittest.TestCase):
                 patch.object(sys, "stdout", new_callable=io.StringIO) as out:
             return vmkit._cli(), out.getvalue()
 
+    def no_lock(self):
+        ctx = patch.object(vmkit, "_serial_lock", side_effect=lambda *a, **kw: nullcontext())
+        self.addCleanup(ctx.stop)
+        ctx.start()
+
     @patch.object(vmkit, "Console")
     @patch.object(vmkit, "login_alpine")
     @patch.object(vmkit, "Guest")
     def test_named_exec(self, guest, login, console):
+        self.no_lock()
         run = guest.return_value.run
         run.return_value.stdout = "  result"
         run.return_value.returncode = 37
@@ -40,6 +47,7 @@ class ExecTests(unittest.TestCase):
     @patch.object(vmkit, "Console")
     @patch.object(vmkit, "login_alpine")
     def test_named_errors(self, login, console):
+        self.no_lock()
         with patch.object(sys, "stderr", io.StringIO()):
             for args in [("../vm", "--", "true"), ("vm", "--"), ("vm", "--timeout", "nan", "--", "true")]:
                 with self.assertRaises(SystemExit) as exc:
@@ -126,6 +134,7 @@ with patch.object(vmkit, '_attached_guest') as attach:
     @patch.object(vmkit, "login_alpine")
     @patch.object(vmkit, 'Guest')
     def test_socket(self, guest, login, console):
+        self.no_lock()
         run = guest.return_value.run
         run.return_value = subprocess.CompletedProcess([], 42, 'failed')
         self.assertEqual(self.cli('--socket', './-s.sock', '--', 'false'), (42, 'failed'))
@@ -137,6 +146,7 @@ with patch.object(vmkit, '_attached_guest') as attach:
     @patch.object(vmkit, "login_alpine")
     @patch.object(vmkit, "Guest")
     def test_socket_allows_symlinked_directory(self, guest, login, console):
+        self.no_lock()
         guest.return_value.run.return_value = subprocess.CompletedProcess([], 0, 'ok')
         with tempfile.TemporaryDirectory() as tmp:
             real = Path(tmp) / "real"

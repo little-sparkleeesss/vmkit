@@ -64,6 +64,8 @@ PY
 python3 vmkit.py run alpine -- uname -r
 ```
 
+`build_alpine` 会自动加入 `qemu-guest-agent` 包（调用方已列出则不重复），并在目标系统启用其 OpenRC 服务。示例中的 `packages` 无需再手动写它。
+
 ## 一次性串口测试
 
 准备好上面的 `alpine` 镜像，要求支持 Alpine 串口登录、`sh` 和 `base64 -d`。`run` 暂不支持 SSH 镜像。默认没有网卡，每次创建独立的临时 qcow2 覆盖盘，不直接写入 base。
@@ -89,9 +91,15 @@ python3 vmkit.py cp vm1:/tmp/result ./result
 python3 vmkit.py cp --dir runs/test1/logs vm1:/tmp/report ./report
 ```
 
-`cp`、`run --cp`、`Guest.put/get` 和 Lab 节点统一通过 Virtio Serial 数据传输端口发送 tar 流。`ttyS0` 只负责控制、日志和握手标记。不依赖网络、SCP、共享目录或临时数据盘。旧的 `--upload-mode` 已移除。旧版运行中的实例没有数据端口，使用 `cp` 前请先保存需要的修改再重建实例。裸 `QemuVM` 和 `VMGroup` 不自动添加传输通道。
+`cp`、`run --cp`、`Guest.put/get` 和 Lab 节点统一通过 Virtio Serial 数据传输端口发送 tar 流。数据面始终走 `vmkit.transfer`，不依赖网络、SCP、共享目录或临时数据盘。旧的 `--upload-mode` 已移除。旧版运行中的实例没有数据端口，使用 `cp` 前请先保存需要的修改再重建实例。裸 `QemuVM` 和 `VMGroup` 不自动添加传输通道。
 
-仅复制时需要 Guest 支持 `CONFIG_VIRTIO_CONSOLE`，能在 `/sys/class/virtio-ports` 找到 `vmkit.transfer`，并提供 `tar`（Alpine busybox tar 即可）、`timeout`、`mkdir`、`sh` 和 `base64` 等常用工具。缺少驱动时仍能执行命令，但复制会明确失败，不自动切换协议。请勿并发操作同一控制台。中断后请确认控制台可用，再从头重试。
+控制面优先使用 Guest 内的 `qemu-guest-agent`：vmkit 通过同一 virtio-serial 总线的 `org.qemu.guest_agent.0` 端口执行短控制脚本，脚本再在 `vmkit.transfer` 端口完成 ready 握手和 tar 流传输。Agent 模式下 `ttyS0` 完全不参与传输，因此可以在复制文件的同时用 `exec` 操作同一实例。Agent 模式要求 Guest 加载 `virtio_console` 并安装、启用并运行 `qemu-guest-agent`。Alpine 构建器会自动安装并启用 `qemu-guest-agent` 服务，并把 `virtio_console` 与 `tun` 写入 `/etc/modules`；自定义构建器也应做同样处理。`qemu-guest-agent` 对基本复制是可选的，但要在 `exec` 同时传输文件则是必需的。
+
+没有安装、未运行或不支持 `guest-exec` 的自定义/旧镜像仍可复制：探测失败后回退到原有的串口控制路径（`ttyS0` 只发控制标记，tar 仍走 `vmkit.transfer`）。回退模式下串口独占：`cp` 会排队等待（默认超时 900 秒，超时返回 124），期间 `exec`/`reboot` 会立即失败返回 125，并报告占用者（pid/操作）及安装启用 `qemu-guest-agent` 的提示，不会卡在串口提示符等待。实例元数据没有 `qga` 字段或 agent 探测失败时也会自动回退；没有数据端口的旧实例同样需要重建。
+
+Guest 侧需要 `CONFIG_VIRTIO_CONSOLE`，能在 `/sys/class/virtio-ports` 找到 `vmkit.transfer`，并提供 `tar`（Alpine busybox tar 即可）、`timeout`、`mkdir`、`sh` 和 `base64` 等常用工具。缺少驱动时仍能执行命令，但复制会明确失败，不自动切换协议。请勿并发操作同一串口控制台；agent 模式的并发传输由主机侧锁串行化。中断后请确认控制台可用，再从头重试。
+
+主机侧按实例使用文件锁保护串口控制台（`<name>.sock.lock`）和单客户端 `qemu-guest-agent` 通道（实例日志目录的 `qga.lock`）：同类 `cp` 排队执行，agent 传输与 `exec` 互不阻塞。等待时默认只在 stderr 是 TTY 且等待超过短暂延迟后用单行 `\r` 刷新提示，取得锁或失败后清除，不会向 stdout 写进度。`VMKIT_PROGRESS=auto|always|never` 可控制：`auto`（默认）仅 TTY 延迟后显示，`always` 连非 TTY 也向 stderr 输出单行提示，`never` 静默。进度写入失败（如 broken pipe）不会影响操作。
 
 上传和下载不设大小上限，也不做校验和或原子发布；失败时目标可能留下部分文件。归档承载文件、目录、符号链接（及硬链接）、权限、uid/gid 和 mtime；Host 解包使用安全过滤并限制特殊权限位。上传由 Guest 的 `tar` 解包到目标父目录（必要时创建，覆盖/合并已有目标）。下载先解包到目标父目录旁的安全临时目录再替换或合并到本地目标：拒绝绝对路径、`..`、越界的符号链接/硬链接目标以及不支持的成员类型；要求本地父目录存在且路径上无符号链接，拒绝覆盖已有符号链接目标，合并已有目录时不跟随其中的符号链接。已有普通文件和目录会被覆盖或合并。拷贝期间修改源文件属于未定义行为。仍请只在可信测试镜像中使用，不要把它当作恶意 Guest 隔离机制。
 
@@ -191,7 +199,7 @@ python3 vmkit.py reboot dev --timeout 120
 python3 vmkit.py down dev
 ```
 
-`reboot NAME [--dir DIR] [--timeout N]` 仅支持新版 `up` 创建的串口实例。它在原 QEMU 进程内重启 guest，保留原覆盖盘，重新登录并确认 Linux `boot_id` 已变化才报告成功。重启期间不要并发使用该串口。发出重启请求后，实例在验证成功前标记为 `starting`。超时（默认 120 秒）返回 124，无法验证时返回 125，保留实例供 `down` 清理。`run` 和普通 `QemuVM` 的默认重启行为不变。
+`reboot NAME [--dir DIR] [--timeout N]` 仅支持新版 `up` 创建的串口实例。它在原 QEMU 进程内重启 guest，保留原覆盖盘，重新登录并确认 Linux `boot_id` 已变化才报告成功。重启会占用实例串口锁（非阻塞）；串口被 `exec` 或串口回退 `cp` 占用时立即返回 125 并提示占用者，而不是等待。发出重启请求后，实例在验证成功前标记为 `starting`。超时（默认 120 秒）返回 124，无法验证时返回 125，保留实例供 `down` 清理。`run` 和普通 `QemuVM` 的默认重启行为不变。
 
 `up` 用独立 qcow2 覆盖盘启动无网卡的 Alpine 串口实例，等登录就绪后返回。`exec`、`cp` 结束不关机，`down` 停机并清理覆盖盘、串口和实例状态，可重复执行。每次启动的 QEMU 和串口启动日志保留在输出提示的独立目录。启动失败会尝试回滚。
 
@@ -327,7 +335,7 @@ python3 vmkit.py exec --ssh --port 2222 --user tester 127.0.0.1 -- uname -r
 
 三种目标都必须用 `--` 分隔命令和选项。需要 shell 语法时使用 `-- sh -c '...'`，普通命令直接分参数写。`run` 和 `exec` 只接受完整选项名。实例名和 `--dir` 仍要求可信的非符号链接目录；`exec --socket PATH` 直接连接指定路径，不套用实例目录的符号链接限制。以 `-` 开头的相对路径请写成 `./-name`。
 
-`exec` 不追加状态行，退出码跟随命令或 SSH 客户端。参数错误返回 `2`，vmkit 等待超时返回 `124`，串口断线或无法启动 SSH 客户端等环境错误返回 `125`。串口模式使用 `Guest.run`，需要 Guest 有 `base64` 和 `sh`，编码后的命令行须小于 4096 字节，更长的脚本请先写入 Guest 文件再执行；输出包含串口上的错误信息。SSH 模式单独转发 stderr，无法解码的字节替换为占位字符。连接或主机密钥校验失败通常返回 `255`，远端命令也可能返回同一个值。
+`exec` 不追加状态行，退出码跟随命令或 SSH 客户端。参数错误返回 `2`，vmkit 等待超时返回 `124`，串口断线或无法启动 SSH 客户端等环境错误返回 `125`。串口模式以非阻塞方式获取实例串口锁；已被 `cp` 串口回退或 `reboot` 占用时立即返回 `125`，stderr 给出占用者 pid/操作以及 `qemu-guest-agent` 提示，不会等待串口提示符超时。串口模式使用 `Guest.run`，需要 Guest 有 `base64` 和 `sh`，编码后的命令行须小于 4096 字节，更长的脚本请先写入 Guest 文件再执行；输出包含串口上的错误信息。SSH 模式单独转发 stderr，无法解码的字节替换为占位字符。连接或主机密钥校验失败通常返回 `255`，远端命令也可能返回同一个值。
 
 `Console.run()`、`Guest.run()` 和 `SshConsole.run()` 都接受 shell 字符串或参数列表，返回 `subprocess.CompletedProcess`，保留末尾换行。传 `check=True` 时，命令失败抛出 `subprocess.CalledProcessError`。串口的 `stderr` 为 `None`，SSH 单独捕获 `stderr`。
 

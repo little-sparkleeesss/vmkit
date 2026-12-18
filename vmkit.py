@@ -851,6 +851,417 @@ def _remove_tree(path):
     shutil.rmtree(path, ignore_errors=True)
 
 
+# ===================== 主机侧锁与等待反馈 =====================
+_PROGRESS_DELAY = 0.5
+_PROGRESS_INTERVAL = 1.0
+_TRANSFER_TIMEOUT = 900
+_QGA_PROBE_TIMEOUT = 1.5
+_QGA_BUSY_HINT = ('qemu-guest-agent is not available or not running; install and enable '
+                  'qemu-guest-agent in the guest for concurrent transfers and commands')
+
+
+class _LockBusy(RuntimeError):
+    pass
+
+
+class _QgaUnavailable(RuntimeError):
+    pass
+
+
+def _stderr_isatty():
+    try:
+        return bool(sys.stderr.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+class _ProgressNotice:
+    """Waiting notices go to stderr only and never interfere with stdout."""
+
+    def __init__(self):
+        mode = os.environ.get('VMKIT_PROGRESS', 'auto').strip().lower()
+        if mode not in ('auto', 'always', 'never'):
+            mode = 'auto'
+        tty = _stderr_isatty()
+        self.dynamic = tty and mode != 'never'
+        self.enabled = mode == 'always' or (mode == 'auto' and tty)
+        self.start = time.monotonic()
+        self._shown = False
+        self._last = 0.0
+        self._disabled = False
+
+    def _write(self, text):
+        if self._disabled:
+            return
+        try:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        except (BrokenPipeError, OSError, ValueError, AttributeError):
+            self._disabled = True
+
+    def waiting(self, text):
+        if not self.enabled or self._disabled:
+            return
+        now = time.monotonic()
+        elapsed = now - self.start
+        if elapsed < _PROGRESS_DELAY:
+            return
+        line = f'{text}, {int(elapsed)}s...'
+        if self.dynamic:
+            self._write('\r' + line)
+            self._shown = True
+        else:
+            if self._shown and now - self._last < _PROGRESS_INTERVAL:
+                return
+            self._write(line + '\n')
+            self._shown = True
+            self._last = now
+
+    def close(self):
+        if self.dynamic and self._shown and not self._disabled:
+            self._write('\r\x1b[K')
+        self._shown = False
+
+
+def _format_lock_holder(holder):
+    if not isinstance(holder, dict):
+        return ''
+    parts = []
+    pid = holder.get('pid')
+    if type(pid) is int and pid > 0:
+        parts.append(f'pid {pid}')
+    op = holder.get('op')
+    if isinstance(op, str) and op:
+        parts.append(op)
+    return f" ({', '.join(parts)})" if parts else ''
+
+
+def _open_lock_file(path, *, dir_fd=None):
+    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
+    if dir_fd is None:
+        fd = os.open(path, flags, 0o600)
+    else:
+        fd = os.open(path, flags, 0o600, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise RuntimeError(f'unsafe lock file: {path}')
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _write_lock_holder(fd, op, instance=None):
+    data = {'pid': os.getpid(), 'op': op, 'time': time.time()}
+    if instance is not None:
+        data['instance'] = instance
+    raw = json.dumps(data, separators=(',', ':')).encode()
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        view = memoryview(raw)
+        while view:
+            count = os.write(fd, view)
+            view = view[count:]
+    except OSError:
+        pass
+
+
+def _read_lock_holder(fd):
+    try:
+        raw = os.pread(fd, 4096, 0)
+        data = json.loads(raw.decode('utf-8', 'replace'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _clear_lock_holder(fd):
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _flock_held(fd, *, instance, op, blocking, timeout=None, deadline=None, check=None,
+                reason_fn, hint=''):
+    if deadline is None and timeout is not None:
+        deadline = time.monotonic() + timeout
+    notice = _ProgressNotice()
+    acquired = False
+    try:
+        while True:
+            if check is not None:
+                check()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                pass
+            holder = _read_lock_holder(fd)
+            reason = reason_fn(holder)
+            if not blocking:
+                message = reason + (f'; {hint}' if hint else '')
+                raise _LockBusy(message)
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                message = f'waiting for {instance}: {reason} timed out'
+                if hint:
+                    message += f'; {hint}'
+                raise Timeout(message)
+            notice.waiting(f'waiting for {instance}: {reason}')
+            delay = 0.05
+            if deadline is not None:
+                delay = min(delay, max(0.001, deadline - now))
+            time.sleep(delay)
+        _write_lock_holder(fd, op, instance)
+        notice.close()
+        yield
+    finally:
+        notice.close()
+        if acquired:
+            _clear_lock_holder(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+@contextmanager
+def _serial_lock(sock, *, instance, op, blocking, timeout=None, deadline=None, check=None,
+                 hint=''):
+    fd = _open_lock_file(sock + '.lock')
+    with _flock_held(fd, instance=instance, op=op, blocking=blocking, timeout=timeout,
+                     deadline=deadline, check=check, hint=hint,
+                     reason_fn=lambda h: 'serial console busy' + _format_lock_holder(h)):
+        yield
+
+
+@contextmanager
+def _qga_lock_fd(fd, *, instance, op, blocking, timeout=None, deadline=None, check=None):
+    with _flock_held(fd, instance=instance, op=op, blocking=blocking, timeout=timeout,
+                     deadline=deadline, check=check,
+                     reason_fn=lambda h: 'another transfer in progress' + _format_lock_holder(h)):
+        yield
+
+
+# ===================== QEMU Guest Agent 最小客户端 =====================
+class _QgaError(RuntimeError):
+    pass
+
+
+class _QgaCommandError(_QgaError):
+    pass
+
+
+class _QgaClient:
+    """Stdlib-only subset of the QGA JSON protocol (single client socket)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.sock = None
+        self.buf = bytearray()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _remaining(self, deadline):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Timeout('qemu-guest-agent timeout')
+        return left
+
+    def _send(self, data, deadline):
+        if self.sock is None:
+            raise _QgaError('qemu-guest-agent not connected')
+        self.sock.settimeout(self._remaining(deadline))
+        try:
+            self.sock.sendall(data)
+        except socket.timeout as error:
+            raise Timeout('qemu-guest-agent timeout') from error
+        except OSError as error:
+            raise _QgaError(f'qemu-guest-agent disconnected: {error}') from error
+
+    def _read_line(self, deadline):
+        while True:
+            newline = self.buf.find(b'\n')
+            if newline >= 0:
+                line = bytes(self.buf[:newline])
+                del self.buf[:newline + 1]
+                return line
+            if len(self.buf) > 1024 * 1024:
+                raise _QgaError('oversized qemu-guest-agent response')
+            if self.sock is None:
+                raise _QgaError('qemu-guest-agent not connected')
+            self.sock.settimeout(self._remaining(deadline))
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout as error:
+                raise Timeout('qemu-guest-agent timeout') from error
+            except OSError as error:
+                raise _QgaError(f'qemu-guest-agent disconnected: {error}') from error
+            if not chunk:
+                raise _QgaError('qemu-guest-agent disconnected')
+            self.buf += chunk
+
+    def connect(self, timeout):
+        deadline = time.monotonic() + timeout
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self._remaining(deadline))
+            sock.connect(self.path)
+        except socket.timeout as error:
+            sock.close()
+            raise Timeout('qemu-guest-agent timeout') from error
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+
+    def handshake(self, timeout):
+        deadline = time.monotonic() + timeout
+        sync_id = int.from_bytes(os.urandom(8), 'big') & ((1 << 63) - 1)
+        msg = json.dumps({'execute': 'guest-sync-delimited',
+                          'arguments': {'id': sync_id}}, separators=(',', ':')).encode() + b'\n'
+        self._send(b'\xff' + msg, deadline)
+        saw_sentinel = False
+        while True:
+            raw = self._read_line(deadline)
+            if b'\xff' in raw:
+                raw = raw.rsplit(b'\xff', 1)[1]
+                saw_sentinel = True
+            if not saw_sentinel:
+                continue
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError):
+                saw_sentinel = False
+                continue
+            if isinstance(obj, dict) and obj.get('return') == sync_id and 'error' not in obj:
+                return sync_id
+            saw_sentinel = False
+
+    def call(self, command, arguments=None, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        request = {'execute': command}
+        if arguments is not None:
+            request['arguments'] = arguments
+        data = json.dumps(request, separators=(',', ':')).encode() + b'\n'
+        self._send(data, deadline)
+        while True:
+            raw = self._read_line(deadline)
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError) as error:
+                raise _QgaError(f'invalid qemu-guest-agent response: {error}') from error
+            if not isinstance(obj, dict):
+                raise _QgaError('invalid qemu-guest-agent response')
+            if 'event' in obj:
+                continue
+            if 'error' in obj:
+                err = obj.get('error')
+                if isinstance(err, dict):
+                    desc = err.get('desc') or err.get('class') or 'error'
+                else:
+                    desc = str(err)
+                raise _QgaCommandError(desc)
+            if 'return' in obj:
+                return obj['return']
+
+    def probe(self, timeout=None):
+        timeout = _QGA_PROBE_TIMEOUT if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        self.connect(self._remaining(deadline))
+        self.handshake(self._remaining(deadline))
+        self.call('guest-ping', timeout=self._remaining(deadline))
+        info = self.call('guest-info', timeout=self._remaining(deadline))
+        if not isinstance(info, dict):
+            return False
+        commands = info.get('supported_commands')
+        if not isinstance(commands, list):
+            return False
+        enabled = set()
+        for item in commands:
+            if isinstance(item, dict) and item.get('enabled') is True and isinstance(item.get('name'), str):
+                enabled.add(item['name'])
+        return {'guest-exec', 'guest-exec-status'} <= enabled
+
+    def exec_start(self, script, timeout):
+        result = self.call('guest-exec', {'path': '/bin/sh', 'arg': ['-c', script],
+                                          'capture-output': True}, timeout=timeout)
+        if not isinstance(result, dict):
+            raise _QgaError('invalid guest-exec response')
+        pid = result.get('pid')
+        if type(pid) is not int or pid <= 0:
+            raise _QgaError('guest-exec did not return a pid')
+        return pid
+
+    def exec_status(self, pid, timeout):
+        status = self.call('guest-exec-status', {'pid': pid}, timeout=timeout)
+        if not isinstance(status, dict):
+            raise _QgaError('invalid guest-exec-status response')
+        return status
+
+
+def _qga_probe(path, timeout=_QGA_PROBE_TIMEOUT):
+    if not path:
+        return False
+    try:
+        with _QgaClient(path) as client:
+            return client.probe(timeout=timeout)
+    except (Timeout, OSError, ValueError, _QgaError):
+        return False
+
+
+def _qga_output(status, limit=512):
+    for key in ('err-data', 'out-data'):
+        value = status.get(key) if isinstance(status, dict) else None
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            raw = base64.b64decode(value, validate=False)
+        except (ValueError, TypeError):
+            continue
+        text = raw.decode('utf-8', 'replace').strip()
+        if text:
+            return text[-limit:]
+    return ''
+
+
+def _qga_transfer_error(status):
+    exitcode = status.get('exitcode')
+    sig = status.get('signal')
+    if sig is not None or exitcode == 137:
+        return Timeout('guest transfer watchdog expired')
+    if exitcode == 42:
+        return RuntimeError('missing vmkit.transfer port; check CONFIG_VIRTIO_CONSOLE and virtio_console')
+    detail = _qga_output(status)
+    message = f'guest file transfer failed (rc={exitcode}); check path, permissions and tar'
+    if detail:
+        message += f'; output: {detail!r}'
+    return RuntimeError(message)
+
+
 class _TransferSession:
     def __init__(self, con, token, upload, remaining):
         self.con = con
@@ -1003,13 +1414,291 @@ class _TransferReader:
         return self.session.read_data(size)
 
 
+class _AgentTransferSession:
+    def __init__(self, qga, pid, data, token, upload, remaining, deadline):
+        self.qga = qga
+        self.pid = pid
+        self.data = data
+        self.upload = upload
+        self.remaining = remaining
+        self.deadline = deadline
+        self.marker = re.compile(token.encode() + rb':ready\r?\n')
+        self.buf = bytearray()
+        self.ready = False
+        self.status = None
+        self.data_eof = False
+        self.write_done = False
+        self.last_poll = 0.0
+
+    def _exit_error(self, status):
+        exitcode = status.get('exitcode')
+        if status.get('signal') is not None or exitcode == 137:
+            return Timeout('guest transfer watchdog expired')
+        if exitcode == 42:
+            return RuntimeError('missing vmkit.transfer port; check CONFIG_VIRTIO_CONSOLE and virtio_console')
+        if exitcode == 0:
+            return None
+        return _qga_transfer_error(status)
+
+    def _poll_status_safe(self):
+        if self.status is not None:
+            return self.status
+        try:
+            status = self.qga.exec_status(self.pid, self.remaining())
+        except _QgaCommandError as error:
+            raise RuntimeError(f'qemu-guest-agent command failed: {error}') from error
+        except (_QgaError, OSError) as error:
+            raise RuntimeError(f'qemu-guest-agent disconnected: {error}') from error
+        if status.get('exited'):
+            self.status = status
+        return status
+
+    def _pump_data(self, timeout):
+        if timeout < 0:
+            timeout = 0
+        try:
+            readable, _, _ = select.select([self.data], [], [], timeout)
+        except (OSError, ValueError) as error:
+            raise RuntimeError('transfer port disconnected') from error
+        if self.data not in readable:
+            return False
+        try:
+            chunk = self.data.recv(65536)
+        except BlockingIOError:
+            return False
+        except OSError as error:
+            raise RuntimeError('transfer port disconnected') from error
+        if not chunk:
+            self.data_eof = True
+        else:
+            self.buf += chunk
+        return True
+
+    def wait_ready(self):
+        while True:
+            match = self.marker.search(bytes(self.buf))
+            if match:
+                del self.buf[:match.end()]
+                self.ready = True
+                return
+            if len(self.buf) > 65536:
+                raise RuntimeError('excessive transfer control output')
+            now = time.monotonic()
+            if now - self.last_poll >= 0.05:
+                status = self._poll_status_safe()
+                self.last_poll = now
+                if status.get('exited'):
+                    error = self._exit_error(status)
+                    if error is not None:
+                        raise error
+                    # The guest can exit right after writing ready (and tar data).
+                    # Drain already-forwarded bytes before concluding it is missing.
+                    while True:
+                        match = self.marker.search(bytes(self.buf))
+                        if match:
+                            del self.buf[:match.end()]
+                            self.ready = True
+                            return
+                        if self.data_eof or not self._pump_data(min(self.remaining(), 0.05)):
+                            raise RuntimeError('guest file transfer failed: missing ready marker')
+            if self.data_eof:
+                status = self._poll_status_safe()
+                if status.get('exited'):
+                    error = self._exit_error(status)
+                    if error is not None:
+                        raise error
+                    raise RuntimeError('guest file transfer failed: missing ready marker')
+                raise RuntimeError('transfer port disconnected')
+            self._pump_data(min(self.remaining(), 0.05))
+
+    def write_all(self, data):
+        view = memoryview(data)
+        while view:
+            now = time.monotonic()
+            if now - self.last_poll >= 0.1:
+                status = self._poll_status_safe()
+                self.last_poll = now
+                if status.get('exited'):
+                    error = self._exit_error(status)
+                    if error is not None:
+                        raise error
+                    raise RuntimeError('guest file transfer failed: upload ended before data stream finished')
+            timeout = min(self.remaining(), 0.05)
+            try:
+                _, writable, _ = select.select([], [self.data], [], timeout)
+            except (OSError, ValueError) as error:
+                raise RuntimeError('transfer port disconnected') from error
+            if self.data not in writable:
+                continue
+            try:
+                count = self.data.send(view[:65536])
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                try:
+                    status = self._poll_status_safe()
+                except Timeout:
+                    raise
+                except RuntimeError:
+                    status = None
+                if status and status.get('exited'):
+                    mapped = self._exit_error(status)
+                    if mapped is not None:
+                        raise mapped
+                raise RuntimeError('transfer port disconnected') from error
+            if not count:
+                raise RuntimeError('transfer port disconnected')
+            view = view[count:]
+
+    def finish_upload(self):
+        try:
+            self.data.shutdown(socket.SHUT_WR)
+        except OSError as error:
+            raise RuntimeError('transfer port disconnected') from error
+        self.write_done = True
+
+    def wait_end(self):
+        while True:
+            status = self._poll_status_safe()
+            if status.get('exited'):
+                error = self._exit_error(status)
+                if error is not None:
+                    raise error
+                if not self.ready:
+                    raise RuntimeError('invalid transfer header')
+                if self.upload and not self.write_done:
+                    raise RuntimeError('guest file transfer failed: upload ended before data stream finished')
+                return
+            left = self.remaining()
+            time.sleep(min(0.05, left))
+
+    def read_data(self, size):
+        if size <= 0:
+            return b''
+        while True:
+            if self.buf:
+                chunk = bytes(self.buf[:size])
+                del self.buf[:size]
+                return chunk
+            if self.data_eof:
+                if self.status is None:
+                    status = self._poll_status_safe()
+                    if status.get('exited'):
+                        error = self._exit_error(status)
+                        if error is not None:
+                            raise error
+                return b''
+            if self.status is not None:
+                if not self._pump_data(min(self.remaining(), 0.05)):
+                    return b''
+                continue
+            now = time.monotonic()
+            if now - self.last_poll >= 0.1:
+                status = self._poll_status_safe()
+                self.last_poll = now
+                if status.get('exited'):
+                    error = self._exit_error(status)
+                    if error is not None:
+                        raise error
+                    continue
+            self._pump_data(min(self.remaining(), 0.1))
+
+
+def _build_agent_script(remote, token, upload, remaining_secs):
+    script = (
+        f'set -e; path={shlex.quote(remote)}; tag={token}; '
+        'for dev in /sys/class/virtio-ports/*; do '
+        'if [ "$(cat "$dev/name" 2>/dev/null)" = vmkit.transfer ]; then '
+        'port=/dev/${dev##*/}; break; fi; done; '
+        'test -c "${port:-}" || exit 42; '
+        'exec 3<>"$port"; '
+    )
+    if upload:
+        script += (
+            'dir=${path%/*}; [ -n "$dir" ] || dir=/; '
+            'mkdir -p "$dir"; '
+            'printf "%s:ready\\n" "$tag" >&3; '
+            'tar -xf - -C "$dir" <&3'
+        )
+    else:
+        script += (
+            'dir=${path%/*}; [ -n "$dir" ] || dir=/; name=${path##*/}; '
+            'printf "%s:ready\\n" "$tag" >&3; '
+            'exec tar cf - -C "$dir" "$name" >&3'
+        )
+    encoded = base64.b64encode(script.encode()).decode()
+    return (f'v=$(printf %s {encoded} | base64 -d) && '
+            f'timeout -s KILL {math.ceil(remaining_secs)} sh -c "$v"')
+
+
+def _stream_upload(session, local, remote):
+    writer = _TransferWriter(session)
+    tar = tarfile.open(fileobj=writer, mode='w|', format=tarfile.GNU_FORMAT)
+    try:
+        tar.add(local, arcname=remote.rsplit('/', 1)[-1])
+        tar.close()
+    except BaseException:
+        try:
+            tar.close()
+        except BaseException:
+            pass
+        raise
+    session.finish_upload()
+    session.wait_end()
+
+
+def _stream_download(session, local):
+    parent, base = os.path.split(local)
+    parent = parent or '.'
+    tar = None
+    work = tempfile.mkdtemp(prefix='.vmkit-', dir=parent)
+    try:
+        tar = tarfile.open(fileobj=_TransferReader(session), mode='r|')
+        directories = []
+        for member in tar:
+            _validate_archive_member(member, base)
+            is_dir = member.isdir()
+            _tar_extract(tar, member, work, not is_dir)
+            if is_dir:
+                directories.append(member)
+        session.wait_end()
+        source = os.path.join(work, base)
+        if not os.path.lexists(source):
+            raise RuntimeError('guest tar stream did not contain the requested path')
+        _commit_extracted(source, os.path.join(parent, base))
+        for member in sorted(directories, key=lambda m: m.name.count('/'), reverse=True):
+            target = os.path.join(parent, member.name)
+            if os.path.isdir(target) and not os.path.islink(target):
+                _tar_extract(tar, member, parent, True)
+    except (tarfile.TarError, EOFError) as error:
+        raise RuntimeError(f'invalid guest tar stream: {error}') from error
+    finally:
+        if tar is not None:
+            try:
+                tar.close()
+            except Exception:
+                pass
+        _remove_tree(work)
+
+
+_QGA_AUTO = object()
+
+
 class Guest:
     """由 vm() 提供的临时 guest. 串口将 stdout 和 stderr 合并为文本."""
 
-    def __init__(self, machine, console, log_dir):
+    def __init__(self, machine, console, log_dir, *, instance=None, instance_info=None,
+                 qga_socket=_QGA_AUTO, qga_dir=None, instance_name=None):
         self.machine = machine
         self.console = console
         self.log_dir = log_dir
+        self._instance = instance
+        self._instance_info = instance_info
+        self._qga_setting = qga_socket
+        self._qga_dir = qga_dir
+        self._instance_name = instance_name
+        self._lock_op = 'cp' if machine is None else 'transfer'
+        self._agent_supported = None
         self.failed = False
         self.upload_failed = False
         self.collect_failed = False
@@ -1034,6 +1723,59 @@ class Guest:
             self.failed = self.upload_failed = True
             raise
 
+    def _transfer_agent(self, qga_path, path, local, remote, upload, token, remaining, deadline):
+        client = _QgaClient(qga_path)
+        data = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            try:
+                client.connect(min(5.0, remaining()))
+                client.handshake(min(5.0, remaining()))
+            except Timeout as error:
+                try:
+                    remaining()
+                except Timeout:
+                    raise
+                raise _QgaUnavailable(f'qemu-guest-agent timeout: {error}') from error
+            except (OSError, _QgaError) as error:
+                raise _QgaUnavailable(f'qemu-guest-agent unavailable: {error}') from error
+            try:
+                data.settimeout(min(5.0, remaining()))
+                data.connect(path)
+            except socket.timeout as error:
+                try:
+                    remaining()
+                except Timeout:
+                    raise
+                raise RuntimeError('transfer port disconnected') from error
+            except OSError as error:
+                raise RuntimeError('transfer port disconnected') from error
+            data.setblocking(False)
+            script = _build_agent_script(remote, token, upload, remaining())
+            try:
+                pid = client.exec_start(script, timeout=remaining())
+            except _QgaCommandError as error:
+                raise _QgaUnavailable(f'guest-exec unavailable: {error}') from error
+            except (OSError, _QgaError) as error:
+                raise _QgaUnavailable(f'qemu-guest-agent unavailable: {error}') from error
+            except Timeout as error:
+                try:
+                    remaining()
+                except Timeout:
+                    raise
+                raise _QgaUnavailable(f'qemu-guest-agent timeout: {error}') from error
+            session = _AgentTransferSession(client, pid, data, token, upload, remaining, deadline)
+            session.wait_ready()
+            if upload:
+                _stream_upload(session, local, remote)
+            else:
+                _stream_download(session, local)
+        finally:
+            client.close()
+            try:
+                data.close()
+            except OSError:
+                pass
+
     def _transfer(self, remote, local, upload, timeout):
         if upload:
             local = _check_local_source(local)
@@ -1042,15 +1784,31 @@ class Guest:
         deadline = time.monotonic() + timeout
         token = uuid.uuid4().hex
         con = self.console
-        path = os.path.join(self.log_dir, 'transfer.sock')
+        instance = None
+        info = None
         if self.machine is None:
-            instance = _Instance(os.path.basename(con.sock_path)[:-5], self.log_dir)
-            info = instance.read()
+            if self._instance is not None:
+                instance = self._instance
+                info = self._instance_info if self._instance_info is not None else instance.read()
+            else:
+                if con is None:
+                    raise RuntimeError('serial console unavailable')
+                instance = _Instance(os.path.basename(con.sock_path)[:-5], self.log_dir)
+                info = instance.read()
             path = instance._transfer_socket(info)
             if not path:
                 raise RuntimeError('no Virtio Serial port; recreate the instance with up')
             if info['socket'] != VMGroup._identity(instance.sock, stat.S_IFSOCK):
                 raise RuntimeError('instance socket ownership changed')
+            qga_path = None if self._qga_setting is _QGA_AUTO else self._qga_setting
+            qga_dir = self._qga_dir or info.get('logs') or self.log_dir
+        else:
+            path = os.path.join(self.log_dir, 'transfer.sock')
+            if self._qga_setting is _QGA_AUTO:
+                qga_path = os.path.join(self.log_dir, 'qga.sock')
+            else:
+                qga_path = self._qga_setting
+            qga_dir = self._qga_dir or self.log_dir
 
         def remaining():
             _check_startup(self.machine, 'transfer')
@@ -1058,6 +1816,46 @@ class Guest:
             if left <= 0:
                 raise Timeout('Virtio Serial transfer timed out')
             return left
+
+        name = self._instance_name
+        if not name:
+            machine_name = getattr(self.machine, 'name', None) if self.machine is not None else None
+            if isinstance(machine_name, str) and machine_name:
+                name = machine_name
+            else:
+                name = os.path.basename(os.path.normpath(self.log_dir)) or 'vm'
+
+        agent_error = None
+        if qga_path and self._agent_supported is not False:
+            lock_fd = None
+            try:
+                if self.machine is None and instance is not None and info is not None:
+                    with instance._log_directory(info) as logs_fd:
+                        lock_fd = _open_lock_file('qga.lock', dir_fd=logs_fd)
+                else:
+                    lock_fd = _open_lock_file(os.path.join(qga_dir, 'qga.lock'))
+            except (FileNotFoundError, NotADirectoryError):
+                self._agent_supported = False
+                qga_path = None
+            if lock_fd is not None:
+                with _qga_lock_fd(lock_fd, instance=name, op=self._lock_op, blocking=True,
+                                  deadline=deadline,
+                                  check=lambda: _check_startup(self.machine, 'transfer')):
+                    if self._agent_supported is None:
+                        probe_timeout = min(_QGA_PROBE_TIMEOUT, remaining())
+                        self._agent_supported = _qga_probe(qga_path, probe_timeout)
+                    if self._agent_supported:
+                        try:
+                            self._transfer_agent(qga_path, path, local, remote, upload,
+                                                 token, remaining, deadline)
+                            return
+                        except _QgaUnavailable as error:
+                            agent_error = error
+                            self._agent_supported = False
+
+        if con is None:
+            detail = f': {agent_error}' if agent_error else ''
+            raise _QgaUnavailable(f'qemu-guest-agent is unavailable{detail}')
 
         # The guest opens the data port inside the watchdog, not in its parent.
         # Only short control messages go over ttyS0, never file data.
@@ -1110,54 +1908,14 @@ class Guest:
         with transfer_session():
             session.wait_ready()
             if upload:
-                writer = _TransferWriter(session)
-                tar = tarfile.open(fileobj=writer, mode='w|', format=tarfile.GNU_FORMAT)
-                try:
-                    tar.add(local, arcname=remote.rsplit('/', 1)[-1])
-                    tar.close()
-                except BaseException:
-                    try:
-                        tar.close()
-                    except BaseException:
-                        pass
-                    raise
-                session.finish_upload()
-                session.wait_end()
+                _stream_upload(session, local, remote)
             else:
-                parent, base = os.path.split(local)
-                parent = parent or '.'
-                tar = None
-                work = tempfile.mkdtemp(prefix='.vmkit-', dir=parent)
-                try:
-                    tar = tarfile.open(fileobj=_TransferReader(session), mode='r|')
-                    directories = []
-                    for member in tar:
-                        _validate_archive_member(member, base)
-                        is_dir = member.isdir()
-                        _tar_extract(tar, member, work, not is_dir)
-                        if is_dir:
-                            directories.append(member)
-                    session.wait_end()
-                    source = os.path.join(work, base)
-                    if not os.path.lexists(source):
-                        raise RuntimeError('guest tar stream did not contain the requested path')
-                    _commit_extracted(source, os.path.join(parent, base))
-                    for member in sorted(directories, key=lambda m: m.name.count('/'), reverse=True):
-                        target = os.path.join(parent, member.name)
-                        if os.path.isdir(target) and not os.path.islink(target):
-                            _tar_extract(tar, member, parent, True)
-                except (tarfile.TarError, EOFError) as error:
-                    raise RuntimeError(f'invalid guest tar stream: {error}') from error
-                finally:
-                    if tar is not None:
-                        try:
-                            tar.close()
-                        except Exception:
-                            pass
-                    _remove_tree(work)
+                _stream_download(session, local)
 
     def run(self, command, timeout: float = 30, check: bool = False):
         """字符串按 shell 执行, 参数列表按 argv 执行. 返回 CompletedProcess."""
+        if self.console is None:
+            raise RuntimeError('serial console unavailable')
         con = self.console
         prepared = _prepare_serial_command(command, timeout)
         previous = con._startup_check
@@ -1189,10 +1947,13 @@ def _stop_foreground(machine):
 
 
 def _transfer_args(directory):
-    path = _qemu_value(os.path.join(directory, 'transfer.sock'))
+    transfer = _qemu_value(os.path.join(directory, 'transfer.sock'))
+    qga = _qemu_value(os.path.join(directory, 'qga.sock'))
     return ['-device', 'virtio-serial-pci',
-            '-chardev', f'socket,id=transfer,path={path},server=on,wait=off',
-            '-device', 'virtserialport,chardev=transfer,name=vmkit.transfer']
+            '-chardev', f'socket,id=transfer,path={transfer},server=on,wait=off',
+            '-device', 'virtserialport,chardev=transfer,name=vmkit.transfer',
+            '-chardev', f'socket,id=qga,path={qga},server=on,wait=off',
+            '-device', 'virtserialport,chardev=qga,name=org.qemu.guest_agent.0']
 
 
 def _kernel_args(kernel, initrd, append):
@@ -1360,7 +2121,8 @@ def vm(image: str, *, kernel=None, initrd=None, append: str | None = None, mount
                 shutil.rmtree(directory)
             else:
                 share_sockets = [os.path.join(directory, tag + '.sock') for _, tag, _ in getattr(machine, '_shares', ())]
-                for path in (disk, sock, os.path.join(directory, 'transfer.sock'), *share_sockets):
+                for path in (disk, sock, os.path.join(directory, 'transfer.sock'),
+                             os.path.join(directory, 'qga.sock'), *share_sockets):
                     try:
                         os.unlink(path)
                     except FileNotFoundError:
@@ -1700,6 +2462,9 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
         raise ValueError("未指定 Alpine ISO:设置 $VMKIT_ISO 环境变量,或传 iso= 参数")
     apk_repos = apk_repos or DEFAULT_APK_REPOS
     bake_files = bake_files or []
+    packages = list(packages)
+    if "qemu-guest-agent" not in packages:
+        packages.append("qemu-guest-agent")
     # shell-安全:插进串口 shell 命令的用户输入(repos/pkgs/路径)一律 quote
     repos_args = " ".join(shlex.quote(r) for r in apk_repos)   # 供 printf '%s\n' <args>
     pkgs_args = " ".join(shlex.quote(p) for p in packages)
@@ -1745,6 +2510,14 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
             f"    apk add --root /mnt --no-cache {pkgs_args} >/tmp/vmkit-apk-add.log 2>&1 "
             "|| { tail -4 /tmp/vmkit-apk-add.log; exit 1; }",
             "    tail -4 /tmp/vmkit-apk-add.log",
+            "    if [ -e /mnt/etc/init.d/qemu-guest-agent ]; then",
+            "      chroot /mnt /sbin/rc-update add qemu-guest-agent default",
+            "    else",
+            "      echo 'qemu-guest-agent service unavailable' >&2; exit 1",
+            "    fi",
+            "    for m in tun virtio_console; do",
+            '      grep -qx "$m" /mnt/etc/modules 2>/dev/null || echo "$m" >> /mnt/etc/modules',
+            "    done",
             *[line for b, g in staged for line in (
                 f"    cp /tmp/{shlex.quote(b)} /mnt{shlex.quote(g)}",
                 f"    chmod +x /mnt{shlex.quote(g)}",
@@ -1815,7 +2588,9 @@ def build_alpine(*, out_raw: str, packages, bake_files=None, iso: str = DEFAULT_
                  "printf '#!/bin/sh\\nexec /bin/login -f root\\n' > /etc/autologin.sh && chmod +x /etc/autologin.sh; "
                  "sed -i 's|getty -L 0 ttyS0|getty -n -l /etc/autologin.sh -L 0 ttyS0|' /etc/inittab; "
                  "grep ttyS0 /etc/inittab", 10)
-            step("tun module", "echo tun >> /etc/modules; modprobe tun 2>&1; ls -l /dev/net/tun 2>&1", 15)
+            step("tun/virtio_console module",
+                 "printf 'tun\\nvirtio_console\\n' >> /etc/modules; "
+                 "modprobe tun 2>&1; modprobe virtio_console 2>&1; ls -l /dev/net/tun 2>&1", 15)
             step("interfaces loopback",
                  "printf 'auto lo\\niface lo inet loopback\\n' > /etc/network/interfaces; cat /etc/network/interfaces", 10)
             step("rc-update",
@@ -2098,13 +2873,15 @@ os.execvp(sys.argv[2], sys.argv[2:])
 """
 
 
-def _start_registered(machine, record, save, *, transfer=None, timeout=5):
+def _start_registered(machine, record, save, *, transfer=None, qga=None, timeout=5):
     """Only for persistent foreground VMs. Publish owned sockets before exec."""
     with ExitStack() as stack:
         listeners = []
         endpoints = [('socket' if transfer else 'sock', machine.serial_sock, 'vmkit_uart')]
         if transfer:
             endpoints.append(('transfer', transfer, 'transfer'))
+        if qga:
+            endpoints.append(('qga', qga, 'qga'))
         for key, path, tag in endpoints:
             listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
             listeners.append(listener)
@@ -2119,9 +2896,12 @@ def _start_registered(machine, record, save, *, transfer=None, timeout=5):
                 os.unlink(tmp)
             machine.extra += ['-chardev', f'socket,id={tag},fd={listener.fileno()},server=on,wait=off']
         machine.serial = 'chardev:vmkit_uart'
+        if transfer or qga:
+            machine.extra += ['-device', 'virtio-serial-pci']
         if transfer:
-            machine.extra += ['-device', 'virtio-serial-pci', '-device',
-                              'virtserialport,chardev=transfer,name=vmkit.transfer']
+            machine.extra += ['-device', 'virtserialport,chardev=transfer,name=vmkit.transfer']
+        if qga:
+            machine.extra += ['-device', 'virtserialport,chardev=qga,name=org.qemu.guest_agent.0']
         machine.logf = open(machine.log_path, 'ab')
         r, w = os.pipe()
         try:
@@ -2674,9 +3454,15 @@ class _Instance:
             if (not isinstance(identity, list) or len(identity) != 2
                     or not all(type(n) is int and n >= 0 for n in identity)):
                 return 'invalid identity'
+        if info.get('qga') is not None:
+            identity = info.get('qga')
+            if (not isinstance(identity, list) or len(identity) != 2
+                    or not all(type(n) is int and n >= 0 for n in identity)):
+                return 'invalid identity'
         with self._log_directory(info):
             pass
         self._transfer_socket(info)
+        self._qga_socket(info)
         self._share_files(info)
         # 在删除任一文件前先验证全部剩余资源. QEMU 退出时可能已删除串口.
         for path, key, kind in ((self.disk, 'disk', stat.S_IFREG), (self.sock, 'socket', stat.S_IFSOCK)):
@@ -2695,6 +3481,22 @@ class _Instance:
             try:
                 if VMGroup._identity(path, stat.S_IFSOCK) != info['transfer']:
                     raise RuntimeError('transfer socket ownership changed')
+            except FileNotFoundError:
+                return None
+            return path
+
+    def _qga_socket(self, info):
+        if info.get('qga') is None:
+            return None
+        identity = info['qga']
+        if (not isinstance(identity, list) or len(identity) != 2
+                or not all(type(n) is int and n >= 0 for n in identity)):
+            raise ValueError('invalid qga identity')
+        with self._log_directory(info):
+            path = os.path.join(info['logs'], 'qga.sock')
+            try:
+                if VMGroup._identity(path, stat.S_IFSOCK) != identity:
+                    raise RuntimeError('qga socket ownership changed')
             except FileNotFoundError:
                 return None
             return path
@@ -2725,10 +3527,13 @@ class _Instance:
         try:
             paths = self._share_files(info)
             transfer = self._transfer_socket(info)
+            qga = self._qga_socket(info)
         except FileNotFoundError:
-            paths, transfer = [], None
+            paths, transfer, qga = [], None, None
         if transfer:
             paths.append(transfer)
+        if qga:
+            paths.append(qga)
         for path in paths:
             try:
                 os.unlink(path)
@@ -2788,19 +3593,24 @@ class _Instance:
                 if signals:
                     signals.check()
                 info['starting'] = True
-                _start_registered(machine, info, save, transfer=os.path.join(logs, 'transfer.sock'), timeout=30)
-                con = Console(self.sock, log_path=os.path.join(logs, 'serial.log'))
-                try:
-                    _build_login(machine, con)
-                    if mounts:
-                        _mount_shares(Guest(machine, con, logs), info['mounts'])
-                    _check_startup(machine, 'login')
-                finally:
-                    con.close()
+                _start_registered(machine, info, save, transfer=os.path.join(logs, 'transfer.sock'),
+                                  qga=os.path.join(logs, 'qga.sock'), timeout=30)
+                with _serial_lock(self.sock, instance=self.name, op='up', blocking=False,
+                                  hint=_QGA_BUSY_HINT):
+                    con = Console(self.sock, log_path=os.path.join(logs, 'serial.log'))
+                    try:
+                        _build_login(machine, con)
+                        if mounts:
+                            _mount_shares(Guest(machine, con, logs), info['mounts'])
+                        _check_startup(machine, 'login')
+                    finally:
+                        con.close()
                 if info['socket'] != VMGroup._identity(self.sock, stat.S_IFSOCK):
                     raise RuntimeError(f'ownership changed: {self.sock}')
                 if info['transfer'] != VMGroup._identity(os.path.join(logs, 'transfer.sock'), stat.S_IFSOCK):
                     raise RuntimeError('transfer socket ownership changed')
+                if info.get('qga') != VMGroup._identity(os.path.join(logs, 'qga.sock'), stat.S_IFSOCK):
+                    raise RuntimeError('qga socket ownership changed')
                 info.update(ready=True, starting=False, phase='running')
                 _save_state(self.state, info)
                 if signals:
@@ -2987,35 +3797,37 @@ class _Instance:
                 raise RuntimeError('requires a reboot-capable instance created by up')
             if self.status(info)['status'] != 'running':
                 raise RuntimeError('instance not running')
-            con = Console(self.sock)
-            guest = Guest(None, con, self.directory)
-            try:
-                con._startup_check = remaining
-                con.connect(remaining())
-                login_alpine(con, remaining())
-                before = boot_id()
-                if self.read() != info or self.status(info)['status'] != 'running':
-                    raise RuntimeError('instance changed before reboot')
-                remaining()
-                info.update(ready=False, phase='rebooting')
-                _save_state(self.state, info)
-                # 丢弃旧提示符, 等新系统自行启动. 不向 SYSLINUX 发送回车.
-                token = uuid.uuid4().hex
-                con.sendline(f"printf '%s:reboot\\n' {token}; reboot && sleep 60")
-                con._startup_check = remaining
-                con.read_until(token.encode() + rb':reboot\r?\n', remaining())
-                login_alpine(con, remaining(), wake=False)
-                if boot_id() == before:
-                    raise RuntimeError('guest boot_id unchanged')
-                if info.get('mounts'):
-                    _mount_shares(guest, info['mounts'], remaining())
-                ready = dict(info, ready=True, phase='running')
-                if self.read() != info or self.status(ready)['status'] != 'running':
-                    raise RuntimeError('instance changed during reboot')
-                remaining()
-                _save_state(self.state, ready)
-            finally:
-                con.close()
+            with _serial_lock(self.sock, instance=self.name, op='reboot', blocking=False,
+                              hint=_QGA_BUSY_HINT):
+                con = Console(self.sock)
+                guest = Guest(None, con, self.directory)
+                try:
+                    con._startup_check = remaining
+                    con.connect(remaining())
+                    login_alpine(con, remaining())
+                    before = boot_id()
+                    if self.read() != info or self.status(info)['status'] != 'running':
+                        raise RuntimeError('instance changed before reboot')
+                    remaining()
+                    info.update(ready=False, phase='rebooting')
+                    _save_state(self.state, info)
+                    # 丢弃旧提示符, 等新系统自行启动. 不向 SYSLINUX 发送回车.
+                    token = uuid.uuid4().hex
+                    con.sendline(f"printf '%s:reboot\\n' {token}; reboot && sleep 60")
+                    con._startup_check = remaining
+                    con.read_until(token.encode() + rb':reboot\r?\n', remaining())
+                    login_alpine(con, remaining(), wake=False)
+                    if boot_id() == before:
+                        raise RuntimeError('guest boot_id unchanged')
+                    if info.get('mounts'):
+                        _mount_shares(guest, info['mounts'], remaining())
+                    ready = dict(info, ready=True, phase='running')
+                    if self.read() != info or self.status(ready)['status'] != 'running':
+                        raise RuntimeError('instance changed during reboot')
+                    remaining()
+                    _save_state(self.state, ready)
+                finally:
+                    con.close()
 
     def down(self):
         if not os.path.lexists(self.directory):
@@ -3063,27 +3875,54 @@ def _cp_pair(src, dst, parser):
 
 
 @contextmanager
-def _attached_guest(sock):
+def _attached_guest(sock, *, instance=None, op='exec', blocking=False, timeout=None,
+                    deadline=None, check=None, hint=''):
     directory = os.path.dirname(sock) or '.'
-    con = Console(sock)
-    try:
-        con.connect(10)
-        login_alpine(con, 60)
-        yield Guest(None, con, directory)
-    finally:
-        con.close()
+    if instance is None:
+        instance = os.path.basename(sock) or sock
+    with _serial_lock(sock, instance=instance, op=op, blocking=blocking, timeout=timeout,
+                      deadline=deadline, check=check, hint=hint):
+        con = Console(sock)
+        try:
+            con.connect(10)
+            login_alpine(con, 60)
+            yield Guest(None, con, directory)
+        finally:
+            con.close()
 
 
 def _cp_cli(ns, parser):
     name, download, paths = _cp_pair(ns.src, ns.dst, parser)
     try:
         _check_instance_directory(ns.dir)
-        with _attached_guest(os.path.join(ns.dir, name + '.sock')) as guest:
+        instance = _Instance(name, ns.dir)
+        try:
+            info = instance.read()
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            qga_path = instance._qga_socket(info)
+            if qga_path:
+                guest = Guest(None, None, info['logs'], instance=instance, instance_info=info,
+                              qga_socket=qga_path, qga_dir=info['logs'], instance_name=name)
+                try:
+                    if download:
+                        guest.get(*paths)
+                    else:
+                        guest.put(*paths)
+                    return 0
+                except _QgaUnavailable:
+                    pass
+        with _attached_guest(os.path.join(ns.dir, name + '.sock'), instance=name, op='cp',
+                             blocking=True, timeout=_TRANSFER_TIMEOUT, hint=_QGA_BUSY_HINT) as guest:
             if download:
                 guest.get(*paths)
             else:
                 guest.put(*paths)
         return 0
+    except KeyboardInterrupt:
+        _diagnostic(f'cp {name}: cancelled')
+        return 130
     except (Timeout, OSError, ValueError, RuntimeError) as error:
         _diagnostic(f'cp {name}: {error}')
         return 124 if isinstance(error, Timeout) else 125
@@ -3115,10 +3954,13 @@ def _exec_cli(ns, command, parser):
             directory = 'logs' if ns.dir is None else ns.dir
             if ns.socket:
                 sock = ns.target
+                label = os.path.basename(ns.target) or ns.target
             else:
                 _check_instance_directory(directory)
                 sock = os.path.join(directory, ns.target + '.sock')
-            with _attached_guest(sock) as guest:
+                label = ns.target
+            with _attached_guest(sock, instance=label, op='exec', blocking=False,
+                                 hint=_QGA_BUSY_HINT) as guest:
                 result = guest.run(command, timeout=ns.timeout)
     except (Timeout, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         _diagnostic(f'exec {ns.target}: {error}')

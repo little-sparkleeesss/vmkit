@@ -1,6 +1,7 @@
 """Mocked persistent lifecycle with local Unix sockets; no VM or procfs reads."""
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -54,16 +55,22 @@ class InstanceTests(unittest.TestCase):
         self.login.assert_called_once()
         record = json.loads(self.state.read_text())
         self.assertTrue(record['ready'])
+        logs = Path(record['logs'])
+        self.assertTrue((logs / 'qga.sock').is_socket())
+        self.assertEqual(record['qga'], vmkit.VMGroup._identity(str(logs / 'qga.sock'), vmkit.stat.S_IFSOCK))
         cmd = self.spawn.call_args.args[0]
         self.assertEqual(cmd[cmd.index('-uuid') + 1], record['uuid'])
         self.assertEqual(cmd[cmd.index('-nic') + 1], 'none')
+        self.assertIn('socket,id=qga,', ' '.join(cmd))
+        self.assertIn('virtserialport,chardev=qga,name=org.qemu.guest_agent.0', cmd)
         self.assertEqual(self.cli('up'), 125)
         self.spawn.assert_called_once()
         self.assertEqual(self.cli('down'), 0)
         self.assertEqual(self.cli('down'), 0)
         self.stop.assert_called_once_with(1234, record['uuid'], 'dev')
         self.assert_clean()
-        self.assertTrue((Path(record['logs']) / 'serial.log').exists())
+        self.assertFalse((logs / 'qga.sock').exists())
+        self.assertTrue((logs / 'serial.log').exists())
 
     def inspect(self, *args):
         with patch.object(sys, 'argv', ['vmkit.py', *args, '--dir', str(self.directory)]), \
@@ -302,6 +309,86 @@ class InstanceTests(unittest.TestCase):
         self.state.symlink_to('record')
         self.assertEqual(self.inspect('logs', 'dev'), (125, ''))
 
+    def test_qga_metadata_old_gc_and_cleanup(self):
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        logs = Path(info['logs'])
+        qga = logs / 'qga.sock'
+        # Old metadata without the qga field is still accepted and cleaned up.
+        old = dict(info)
+        old.pop('qga')
+        self.state.write_text(json.dumps(old))
+        with patch('vmkit._verified_pid') as verify:
+            verify.return_value.__enter__.return_value = None
+            rc, text = self.inspect('gc', '--json')
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(text)[0]['action'], 'would_remove')
+            self.assertEqual(self.cli('down'), 0)
+        self.assert_clean()
+        self.stop.assert_called_once_with(1234, info['uuid'], 'dev')
+
+        # Replaced qga socket is rejected by gc and cleanup.
+        self.stop.reset_mock()
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        logs = Path(info['logs'])
+        qga = logs / 'qga.sock'
+        qga.rename(logs / 'old-qga.sock')
+        qga.write_text('foreign')
+        with patch('vmkit._verified_pid') as verify:
+            verify.return_value.__enter__.return_value = None
+            rc, text = self.inspect('gc', '--apply', '--json')
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(text)[0], dict(name='dev', action='skipped',
+                                                       reason='unverified or busy'))
+        info['qga'] = ['bad']
+        self.state.write_text(json.dumps(info))
+        self.assertEqual(self.cli('down'), 125)
+        # Restore a valid old-format record; cleanup tolerates a missing qga file.
+        info = json.loads(self.state.read_text())
+        info.pop('qga')
+        self.state.write_text(json.dumps(info))
+        self.assertEqual(self.cli('down'), 0)
+        self.stop.assert_called_once()
+        self.assert_clean()
+        self.assertTrue(qga.exists())
+
+    def test_gc_apply_removes_qga_socket(self):
+        self.assertEqual(self.cli('up'), 0)
+        info = json.loads(self.state.read_text())
+        qga = Path(info['logs']) / 'qga.sock'
+        self.assertTrue(qga.is_socket())
+        with patch('vmkit._verified_pid') as verify:
+            verify.return_value.__enter__.return_value = None
+            rc, text = self.inspect('gc', '--apply', '--json')
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(text)[0]['action'], 'removed')
+        self.assertFalse(qga.exists())
+        self.assert_clean()
+        self.stop.assert_not_called()
+
+    def test_qga_socket_ownership_conflict_skips_gc(self):
+        self.assertEqual(self.cli('up'), 0)
+        import socket as socket_module
+        info = json.loads(self.state.read_text())
+        logs = Path(info['logs'])
+        qga = logs / 'qga.sock'
+        replacement = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+        self.addCleanup(replacement.close)
+        replacement_path = logs / 'replacement.sock'
+        replacement.bind(str(replacement_path))
+        replacement.listen(1)
+        os.replace(replacement_path, qga)
+        with patch('vmkit._verified_pid') as verify:
+            verify.return_value.__enter__.return_value = None
+            rc, text = self.inspect('gc', '--apply', '--json')
+            self.assertEqual(rc, 0)
+            row = json.loads(text)[0]
+            self.assertEqual(row['action'], 'skipped')
+            self.assertIn('unverified', row['reason'])
+            with self.assertRaisesRegex(RuntimeError, 'qga socket ownership changed'):
+                vmkit._Instance('dev', self.directory)._qga_socket(info)
+
     def test_rollback(self):
         self.login.side_effect = vmkit.Timeout('boot')
         self.assertEqual(self.cli('up'), 124)
@@ -340,6 +427,7 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(self.cli('down'), 0)
         self.assert_clean()
         self.assertTrue((moved / 'transfer.sock').exists())
+        self.assertTrue((moved / 'qga.sock').exists())
         self.stop.assert_called_once()
 
     def test_broken_diagnostic_does_not_skip_rollback(self):

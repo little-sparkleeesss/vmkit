@@ -3,6 +3,7 @@ import io
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,13 @@ import vmkit
 
 class CopyTests(unittest.TestCase):
     def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=".")
+        self.addCleanup(self.tmp.cleanup)
+        self.oldcwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        self.addCleanup(os.chdir, self.oldcwd)
+        os.mkdir("logs")
+        os.makedirs("runs/logs")
         self.console = self.mock("Console")
         self.login = self.mock("login_alpine")
         self.guest = self.mock("Guest").return_value
